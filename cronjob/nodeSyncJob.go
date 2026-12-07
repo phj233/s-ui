@@ -25,15 +25,10 @@ func (s *NodeSyncJob) Run() {
 	if !service.NodesEnabled() {
 		return
 	}
-	usageErr := s.NodeService.RefreshRemoteUsage()
-	if usageErr != nil {
+	if usageErr := s.NodeService.RefreshRemoteUsage(); usageErr != nil {
 		logger.Debug("Synchronize node traffic failed: ", usageErr)
 	}
-	quotaErr := s.NodeService.SyncSharedQuotas()
-	if quotaErr != nil {
+	if quotaErr := s.NodeService.SyncSharedQuotas(); quotaErr != nil {
 		logger.Debug("Synchronize shared node quotas failed: ", quotaErr)
-	}
-	if usageErr == nil && quotaErr == nil {
-		s.NodeService.ClearNodeErrors()
 	}
 }

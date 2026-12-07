@@ -131,6 +131,11 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
+		if act == "edit" && client.Up == 0 && client.Down == 0 {
+			if err = markRemoteClientTrafficReset(tx, client.Id); err != nil {
+				return nil, err
+			}
+		}
 	case "addbulk":
 		var clients []*model.Client
 		err = json.Unmarshal(data, &clients)
@@ -174,6 +179,7 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			return nil, err
 		}
 		seen := make(map[string]bool, len(clients))
+		var resetClientIDs []uint
 		for _, client := range clients {
 			if err = s.validateClientName(tx, client); err != nil {
 				return nil, err
@@ -190,6 +196,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 			s.preserveServerOwnedFields(tx, client)
+			if client.Up == 0 && client.Down == 0 {
+				resetClientIDs = append(resetClientIDs, client.Id)
+			}
 			if len(changedInboundIds) > 0 {
 				inboundIds = common.UnionUintArray(inboundIds, changedInboundIds)
 			}
@@ -202,6 +211,9 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		}
 		err = tx.Save(clients).Error
 		if err != nil {
+			return nil, err
+		}
+		if err = markRemoteClientTrafficReset(tx, resetClientIDs...); err != nil {
 			return nil, err
 		}
 	case "delbulk":
@@ -276,6 +288,18 @@ func (s *ClientService) preserveServerOwnedFields(tx *gorm.DB, client *model.Cli
 	client.Down = existing.Down
 	client.TotalUp = existing.TotalUp
 	client.TotalDown = existing.TotalDown
+}
+
+// markRemoteClientTrafficReset records a pending remote reset when a client is
+// saved with zeroed counters and has usage only on remote nodes, where local
+// counters alone would show no delta on the next node reconciliation.
+func markRemoteClientTrafficReset(tx *gorm.DB, clientIDs ...uint) error {
+	if !NodesEnabled() || len(clientIDs) == 0 {
+		return nil
+	}
+	return tx.Model(&model.NodeClient{}).
+		Where("client_id IN ? AND (up + down) > 0", clientIDs).
+		Update("central_up", -1).Error
 }
 
 func linkRemark(prefix bool, remark string) string {
@@ -691,6 +715,13 @@ func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 			})
 		if result.Error != nil {
 			return result.Error
+		}
+		if NodesEnabled() {
+			if err := tx.Model(&model.NodeClient{}).
+				Where("(up + down) > 0").
+				Update("central_up", -1).Error; err != nil {
+				return err
+			}
 		}
 
 		if result.RowsAffected > 0 {

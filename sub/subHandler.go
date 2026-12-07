@@ -66,6 +66,11 @@ func (s *SubHandler) subHeaders(c *gin.Context) {
 		c.String(400, "Error!")
 		return
 	}
+	if err = s.SubService.AggregateClientUsage(client); err != nil {
+		logger.Error(err)
+		c.String(400, "Error!")
+		return
+	}
 
 	headers := s.SubService.getClientHeaders(client)
 	s.addHeaders(c, headers)

@@ -697,7 +697,7 @@ func (s *NodeService) RefreshRemoteUsage() error {
 		return err
 	}
 	var clients []model.Client
-	if err := database.GetDB().Find(&clients).Error; err != nil {
+	if err := database.GetDB().Order("id").Find(&clients).Error; err != nil {
 		return err
 	}
 	localByID := clientsByID(clients)
@@ -708,8 +708,9 @@ func (s *NodeService) RefreshRemoteUsage() error {
 			failures = append(failures, node.Name+": "+err.Error())
 			continue
 		}
-		if err := s.refreshNodeUsage(node, localByID); err != nil {
-			s.recordNodeStatus(node.Id, err)
+		err := s.refreshNodeUsage(node, clients, localByID)
+		s.recordNodeStatus(node.Id, err)
+		if err != nil {
 			failures = append(failures, node.Name+": "+err.Error())
 		}
 	}
@@ -719,26 +720,29 @@ func (s *NodeService) RefreshRemoteUsage() error {
 	return nil
 }
 
-func (s *NodeService) refreshNodeUsage(node model.Node, localByID map[uint]model.Client) error {
+func nodeNeedsClientSync(node model.Node, mappings []model.NodeClient, remoteByID, localByID map[uint]model.Client) bool {
+	if node.LastError != "" {
+		return true
+	}
+	mappedLocal := make(map[uint]bool, len(mappings))
+	for _, mapping := range mappings {
+		if _, localExists := localByID[mapping.ClientId]; !localExists {
+			return true
+		}
+		if _, remoteExists := remoteByID[mapping.RemoteClientId]; !remoteExists {
+			return true
+		}
+		mappedLocal[mapping.ClientId] = true
+	}
+	return len(mappedLocal) < len(localByID)
+}
+
+func (s *NodeService) refreshNodeUsage(node model.Node, clients []model.Client, localByID map[uint]model.Client) error {
 	mappings, remoteByID, err := s.nodeUsageSnapshot(node)
 	if err != nil {
 		return err
 	}
-	missingManagedUser := false
-	for _, mapping := range mappings {
-		if _, localExists := localByID[mapping.ClientId]; !localExists {
-			continue
-		}
-		if _, remoteExists := remoteByID[mapping.RemoteClientId]; !remoteExists {
-			missingManagedUser = true
-			break
-		}
-	}
-	if missingManagedUser {
-		clients := make([]model.Client, 0, len(localByID))
-		for _, client := range localByID {
-			clients = append(clients, client)
-		}
+	if nodeNeedsClientSync(node, mappings, remoteByID, localByID) {
 		if err := s.syncNodeClients(node, clients); err != nil {
 			return err
 		}
@@ -753,7 +757,8 @@ func (s *NodeService) refreshNodeUsage(node model.Node, localByID map[uint]model
 		if !ok {
 			continue
 		}
-		if local.TotalUp > mapping.CentralTotalUp || local.TotalDown > mapping.CentralTotalDown ||
+		if mapping.CentralUp < 0 || mapping.CentralDown < 0 ||
+			local.TotalUp > mapping.CentralTotalUp || local.TotalDown > mapping.CentralTotalDown ||
 			local.Up < mapping.CentralUp || local.Down < mapping.CentralDown ||
 			(local.NextReset != mapping.CentralNextReset && (local.NextReset > 0 || mapping.CentralNextReset > 0)) {
 			resetIDs = append(resetIDs, mapping.RemoteClientId)
@@ -843,10 +848,17 @@ func (s *NodeService) ResetAllManagedTraffic() error {
 			if !ok {
 				continue
 			}
-			if err := database.GetDB().Model(&model.NodeClient{}).Where("id = ?", mapping.Id).Updates(map[string]interface{}{
-				"central_total_up": local.TotalUp, "central_total_down": local.TotalDown,
-				"central_up": local.Up, "central_down": local.Down,
+			if err := database.GetDB().Model(&model.NodeClient{}).Where("id = ?", mapping.Id).UpdateColumns(map[string]interface{}{
+				"up":                 0,
+				"down":               0,
+				"total_up":           gorm.Expr("total_up + up"),
+				"total_down":         gorm.Expr("total_down + down"),
+				"central_total_up":   local.TotalUp,
+				"central_total_down": local.TotalDown,
+				"central_up":         local.Up,
+				"central_down":       local.Down,
 				"central_next_reset": local.NextReset,
+				"updated_at":         time.Now().Unix(),
 			}).Error; err != nil {
 				failures = append(failures, node.Name+": update traffic reset marker: "+err.Error())
 			}
