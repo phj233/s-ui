@@ -1,7 +1,12 @@
 package service
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"strconv"
@@ -243,6 +248,10 @@ func (s *SettingService) GetWebDomain() (string, error) {
 	return s.getString("webDomain")
 }
 
+func (s *SettingService) SetWebDomain(webDomain string) error {
+	return s.setString("webDomain", webDomain)
+}
+
 func (s *SettingService) GetPort() (int, error) {
 	return s.getInt("webPort")
 }
@@ -257,6 +266,54 @@ func (s *SettingService) GetCertFile() (string, error) {
 
 func (s *SettingService) GetKeyFile() (string, error) {
 	return s.getString("webKeyFile")
+}
+
+// SetWebCert changes the panel's certificate and key paths; an empty argument
+// keeps the stored value. The pair has to end up both set or both empty, and a
+// set pair has to load: the web server refuses to start otherwise, and this is
+// what an admin reaches for when the panel is already down.
+func (s *SettingService) SetWebCert(certFile, keyFile string) error {
+	cert, err := s.GetCertFile()
+	if err != nil {
+		return err
+	}
+	key, err := s.GetKeyFile()
+	if err != nil {
+		return err
+	}
+	if certFile != "" {
+		if err := s.fileExists(certFile); err != nil {
+			return fmt.Errorf("cert file %s does not exist", certFile)
+		}
+		cert = certFile
+	}
+	if keyFile != "" {
+		if err := s.fileExists(keyFile); err != nil {
+			return fmt.Errorf("key file %s does not exist", keyFile)
+		}
+		key = keyFile
+	}
+	if (cert == "") != (key == "") {
+		return errors.New("TLS needs both a certificate and a key: set both, or clear both to serve HTTP")
+	}
+	if cert != "" {
+		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+			return fmt.Errorf("certificate and key do not load: %v", err)
+		}
+	}
+	return s.setWebCert(cert, key)
+}
+
+// ClearWebCert empties both paths, so the panel serves HTTP from its next start.
+func (s *SettingService) ClearWebCert() error {
+	return s.setWebCert("", "")
+}
+
+func (s *SettingService) setWebCert(cert, key string) error {
+	if err := s.setString("webCertFile", cert); err != nil {
+		return err
+	}
+	return s.setString("webKeyFile", key)
 }
 
 func (s *SettingService) GetWebPath() (string, error) {
@@ -460,6 +517,39 @@ func (s *SettingService) SetConfig(config string) error {
 	return s.setString("config", config)
 }
 
+// ConfigStamp identifies the content of a stored config. The panel sends the
+// stamp of the config a page was loaded with back on save, so a page that went
+// stale -- left open across a restore, or in another tab -- cannot write its old
+// config over a newer one (#1374).
+func ConfigStamp(config string) string {
+	sum := sha256.Sum256([]byte(config))
+	return hex.EncodeToString(sum[:8])
+}
+
+// ErrConfigChanged refuses a config save based on a config that is no longer
+// the stored one.
+var ErrConfigChanged = errors.New("the config was changed since this page loaded it: reload the page and make the change again")
+
+// checkConfigBase returns ErrConfigChanged unless base stamps the config
+// stored in tx. An empty base skips the check, for callers that predate it.
+func (s *SettingService) checkConfigBase(tx *gorm.DB, base string) error {
+	if base == "" {
+		return nil
+	}
+	var stored model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&stored).Error; err != nil {
+		return err
+	}
+	current := stored.Value
+	if stored.Id == 0 {
+		current = defaultValueMap["config"]
+	}
+	if ConfigStamp(current) != base {
+		return ErrConfigChanged
+	}
+	return nil
+}
+
 func (s *SettingService) SaveConfig(tx *gorm.DB, config json.RawMessage) error {
 	configs, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
@@ -554,6 +644,38 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 			if err := tx.Create(&model.Setting{Key: key, Value: obj}).Error; err != nil {
 				return err
 			}
+		}
+	}
+	// The web and sub servers refuse to start when only one of a cert/key
+	// pair is set, and the per-key checks above cannot see that: a half pair
+	// saved here only fails at the next restart, when the panel is already
+	// down and the operator cannot fix it from the panel. Reject a save that
+	// touches a pair and leaves it half set, with the same message the
+	// servers log, while the operator is still here to act on it.
+	for _, pair := range [][2]string{
+		{"webCertFile", "webKeyFile"},
+		{"subCertFile", "subKeyFile"},
+	} {
+		if _, touched := settings[pair[0]]; !touched {
+			if _, touched := settings[pair[1]]; !touched {
+				continue
+			}
+		}
+		values := make([]string, 2)
+		for i, key := range pair {
+			var row model.Setting
+			if err := tx.Where("key = ?", key).Limit(1).Find(&row).Error; err != nil {
+				return err
+			}
+			values[i] = row.Value
+		}
+		if (values[0] == "") != (values[1] == "") {
+			set, missing := pair[0], pair[1]
+			if values[0] == "" {
+				set, missing = pair[1], pair[0]
+			}
+			return common.NewError("TLS needs both a certificate and a key: ", set,
+				" is set but ", missing, " is empty. Set both to serve HTTPS, or clear both to serve HTTP.")
 		}
 	}
 	return nil
