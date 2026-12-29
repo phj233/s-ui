@@ -9,6 +9,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
 )
 
 var _ adapter.EndpointManager = (*EndpointManager)(nil)
@@ -84,6 +85,19 @@ func (m *EndpointManager) Remove(tag string) error {
 	return m.scopes.close(endpoint)
 }
 
+// Check builds an endpoint the way Create does, but neither adds nor starts
+// it. The initialize stage is run for one reason only: it is there that an
+// endpoint registers what it has to release, so without it the endpoint just
+// built could not be closed again.
+func (m *EndpointManager) Check(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, endpointType string, options any) error {
+	endpoint, err := m.registry.Create(ctx, router, logger, tag, endpointType, options)
+	if err != nil {
+		return err
+	}
+	err = m.scopes.start(endpointName(endpoint), endpoint, adapter.StartStateInitialize)
+	return E.Errors(err, m.scopes.close(endpoint))
+}
+
 func (m *EndpointManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, endpointType string, options any) error {
 	endpoint, err := m.registry.Create(ctx, router, logger, tag, endpointType, options)
 	if err != nil {
@@ -97,6 +111,14 @@ func (m *EndpointManager) Create(ctx context.Context, router adapter.Router, log
 	}
 	// Started outside the lock: starting may look components up again.
 	if started, stage := m.scopes.current(); started {
+		// Endpoints are ordered by the outbound manager on a start, together
+		// with the outbounds, and it resolves the tags of both.
+		if outbound := service.FromContext[adapter.OutboundManager](ctx); outbound != nil {
+			err = lintDependencies(endpoint, outbound.Outbound)
+			if err != nil {
+				return err
+			}
+		}
 		err = m.scopes.startHot(endpointName(endpoint), endpoint, stage)
 		if err != nil {
 			return err

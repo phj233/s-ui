@@ -39,7 +39,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter() (http.Handler, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -49,19 +49,11 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
 
 	customHeadersStr, err := s.SettingService.GetSubCustomHeaders()
 	if err != nil {
 		return nil, err
-	}
-	if customHeaders := parseCustomHeaders(customHeadersStr); len(customHeaders) > 0 {
-		engine.Use(func(c *gin.Context) {
-			for _, h := range customHeaders {
-				c.Writer.Header().Set(h.key, h.value)
-			}
-			c.Next()
-		})
 	}
 
 	subPath, err := s.SettingService.GetSubPath()
@@ -74,12 +66,14 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	if subDomain != "" {
-		engine.Use(middleware.DomainValidator(subDomain))
-	}
-
 	g := engine.Group(subPath)
-	NewSubHandler(g)
+	NewSubHandler(g, parseCustomHeaders(customHeadersStr)...)
+
+	if subDomain != "" {
+		// Wrapped around the engine rather than added with engine.Use:
+		// gin answers some requests without running any middleware.
+		return middleware.DomainValidator(subDomain, engine), nil
+	}
 
 	return engine, nil
 }
@@ -199,6 +193,11 @@ func (s *Server) Stop() error {
 		err = s.httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if err != nil {
+			// Shutdown only stops waiting at its deadline; connections with a
+			// request in progress stay open. Close them here, or such a request
+			// keeps running in the old handlers after an in-process restart,
+			// with the settings this server was started with.
+			_ = s.httpServer.Close()
 			s.cancel()
 			if s.listener != nil {
 				_ = s.listener.Close()

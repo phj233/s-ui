@@ -34,6 +34,13 @@ import (
 	"github.com/sagernet/sing/service/filemanager"
 )
 
+// The gecko packet sizes hysteria2.NewService falls back to; sing-quic keeps
+// them unexported.
+const (
+	hysteria2GeckoDefaultMinPacketSize = 512
+	hysteria2GeckoDefaultMaxPacketSize = 1200
+)
+
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.Hysteria2InboundOptions](registry, C.TypeHysteria2, NewInbound)
 }
@@ -44,7 +51,7 @@ type Inbound struct {
 	logger    log.ContextLogger
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
-	service   *hysteria2.Service[string]
+	service   *hysteria2.Service[usersession.Login]
 	sessions  *usersession.Registry
 	quic      *quicgrace.Sessions
 }
@@ -79,7 +86,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.Masquerade != nil && options.Masquerade.Type != "" {
 		switch options.Masquerade.Type {
 		case C.Hysterai2MasqueradeTypeFile:
-			masqueradeDirectory := filemanager.BasePath(ctx, os.ExpandEnv(options.Masquerade.FileOptions.Directory))
+			masqueradeDirectory := os.ExpandEnv(options.Masquerade.FileOptions.Directory)
+			if masqueradeDirectory == "" {
+				// http.Dir("") would publish the working directory, where the
+				// database is kept. With no handler every request gets 404.
+				logger.Warn("masquerade directory is empty, serving 404")
+				break
+			}
+			masqueradeDirectory = filemanager.BasePath(ctx, masqueradeDirectory)
 			_, err = filemanager.ReadDir(ctx, masqueradeDirectory)
 			if err != nil && !os.IsNotExist(err) {
 				return nil, E.Cause(err, "read masquerade directory")
@@ -185,7 +199,22 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			}
 		}
 	}
-	hysteriaService, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+	graceOptions := quicgrace.Options{Sessions: inbound.quic}
+	if geckoPassword != "" {
+		if geckoMinPacketSize == 0 {
+			geckoMinPacketSize = hysteria2GeckoDefaultMinPacketSize
+		}
+		if geckoMaxPacketSize == 0 {
+			geckoMaxPacketSize = hysteria2GeckoDefaultMaxPacketSize
+		}
+	}
+	// The service wraps the obfs codec (and the realm punch conn, when realm
+	// is configured) itself; these two mirror the ListenOptions it passes
+	// when it does (hysteria2.Service.Start).
+	obfsEnabled := geckoPassword != "" || salamanderPassword != ""
+	graceOptions.DisableVersionNegotiationPackets = obfsEnabled
+	graceOptions.StatelessReset = !obfsEnabled
+	hysteriaService, err := hysteria2.NewService[usersession.Login](hysteria2.ServiceOptions{
 		Context:            ctx,
 		Logger:             logger,
 		BrutalDebug:        options.BrutalDebug,
@@ -195,15 +224,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		GeckoPassword:      geckoPassword,
 		GeckoMinPacketSize: geckoMinPacketSize,
 		GeckoMaxPacketSize: geckoMaxPacketSize,
+		RealmOptions:       realmOptions,
 		// quicgrace: closing the inbound sends its clients a CONNECTION_CLOSE
 		// instead of leaving them to a 30-second idle timeout, and gives the
-		// session registry a handle to close one client's session. The two
-		// options are the ones the service itself would listen with.
-		TLSConfig: quicgrace.Wrap(tlsConfig, quicgrace.Options{
-			DisableVersionNegotiationPackets: salamanderPassword != "" || geckoPassword != "",
-			StatelessReset:                   salamanderPassword == "" && geckoPassword == "",
-			Sessions:                         inbound.quic,
-		}),
+		// session registry a handle to close one client's session. Its
+		// options are the ones the service itself would listen with
+		// (hysteria2.Service.Start).
+		TLSConfig: quicgrace.Wrap(tlsConfig, graceOptions),
 		QUICOptions: qtls.QUICOptions{
 			IdleTimeout:             options.IdleTimeout.Build(),
 			KeepAlivePeriod:         options.KeepAlivePeriod.Build(),
@@ -218,25 +245,26 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Handler:               inbound,
 		MasqueradeHandler:     masqueradeHandler,
 		BBRProfile:            options.BBRProfile,
-		RealmOptions:          realmOptions,
 	})
 	if err != nil {
 		return nil, err
 	}
-	userList := make([]string, 0, len(options.Users))
+	userList := make([]usersession.Login, 0, len(options.Users))
 	userPasswordList := make([]string, 0, len(options.Users))
 	for _, user := range options.Users {
-		userList = append(userList, user.Name)
+		userList = append(userList, usersession.Login{User: user.Name, Credential: user.Password})
 		userPasswordList = append(userPasswordList, user.Password)
 	}
 	hysteriaService.UpdateUsers(userList, userPasswordList)
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(userList)
 	inbound.service = hysteriaService
 	return inbound, nil
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, closer, found := h.quic.Lookup(source)
+	if !found || !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -251,19 +279,25 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if userName := login.User; userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.sessions.Track(source.String(), h.quic.Closer(source.String()))
+		h.sessions.Bind(userName, session)
+		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+	}
+	if !h.sessions.Current(login) {
+		usersession.Reject(conn, onClose)
+		return
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, closer, found := h.quic.Lookup(source)
+	if !found || !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -278,13 +312,18 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if userName := login.User; userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.sessions.Track(source.String(), h.quic.Closer(source.String()))
+		h.sessions.Bind(userName, session)
+		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+	}
+	if !h.sessions.Current(login) {
+		usersession.Reject(conn, onClose)
+		return
 	}
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
@@ -314,5 +353,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) InterfaceUpdated(ctx context.Context) {
-	h.service.Reset()
+	if h.service != nil {
+		h.service.Reset()
+	}
 }

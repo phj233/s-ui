@@ -1,8 +1,9 @@
 package api
 
 import (
-	"strings"
+	"net/http"
 
+	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -22,8 +23,11 @@ func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 
 func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 	g.Use(func(c *gin.Context) {
-		path := c.Request.URL.Path
-		if !strings.HasSuffix(path, "login") && !strings.HasSuffix(path, "logout") {
+		// Nothing but POST login and GET logout goes without a session. The
+		// route parameters are what the handlers dispatch on; the suffix
+		// test on the path that stood here also waved through every action
+		// name that merely ended in "login" or "logout".
+		if c.Param("postAction") != "login" && c.Param("getAction") != "logout" {
 			checkLogin(c)
 		}
 	})
@@ -46,6 +50,8 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.ProbeNode(c)
 	case "syncNodes":
 		a.ApiService.SyncNodes(c)
+	case "setNodeMaintenance":
+		a.ApiService.SetNodeMaintenance(c)
 	case "restartApp":
 		a.ApiService.RestartApp(c)
 	case "restartSb":
@@ -60,12 +66,17 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.SubConvert(c)
 	case "importdb":
 		a.ApiService.ImportDb(c)
+		// The import swapped the database under the token API's cached list;
+		// the restart that would refresh it only comes a few seconds later.
+		a.apiv2.ReloadTokens()
 	case "addToken":
 		a.ApiService.AddToken(c)
 		a.apiv2.ReloadTokens()
 	case "deleteToken":
 		a.ApiService.DeleteToken(c)
 		a.apiv2.ReloadTokens()
+	case "delChanges":
+		a.ApiService.DelChanges(c)
 	case "closeSessions":
 		a.ApiService.CloseSessions(c)
 	case "update":
@@ -85,7 +96,7 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.Logout(c)
 	case "load":
 		a.ApiService.LoadData(c)
-	case "inbounds", "outbounds", "endpoints", "services", "tls", "clients", "config", "nodes":
+	case "inbounds", "outbounds", "endpoints", "services", "tls", "clients", "config", "rules", "dnsservers", "dnsrules", "nodes":
 		err := a.ApiService.LoadPartialData(c, []string{action})
 		if err != nil {
 			jsonMsg(c, action, err)
@@ -118,6 +129,14 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 	case "singbox-config":
 		a.ApiService.GetSingboxConfig(c)
 	case "checkOutbound":
+		// SameOrigin passes this because it is a GET, yet it is no read: the
+		// server connects to the address given in the query. Unchecked, any
+		// page the session cookie is sent from -- a sibling subdomain, another
+		// port of this host -- could point that at loopback or the LAN.
+		if !middleware.FromOwnPage(c) {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		a.ApiService.GetCheckOutbound(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))

@@ -2,8 +2,11 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -62,7 +65,7 @@ func TestPeriodicResetSkipsZeroResetDays(t *testing.T) {
 		Down:      700,
 	})
 
-	if _, err := s.ResetClients(db, now); err != nil {
+	if _, _, err := s.ResetClients(db, now); err != nil {
 		t.Fatalf("ResetClients: %v", err)
 	}
 
@@ -93,7 +96,7 @@ func TestPeriodicResetRollsTrafficForward(t *testing.T) {
 		TotalDown: 200,
 	})
 
-	if _, err := s.ResetClients(db, now); err != nil {
+	if _, _, err := s.ResetClients(db, now); err != nil {
 		t.Fatalf("ResetClients: %v", err)
 	}
 
@@ -124,7 +127,7 @@ func TestPeriodicResetLeavesFutureBoundariesAlone(t *testing.T) {
 		Up:        500,
 	})
 
-	if _, err := s.ResetClients(db, now); err != nil {
+	if _, _, err := s.ResetClients(db, now); err != nil {
 		t.Fatalf("ResetClients: %v", err)
 	}
 
@@ -262,7 +265,7 @@ func TestResetUsageCountsTrafficArrivingWhileOpen(t *testing.T) {
 	}
 }
 
-// A periodic reset that re-enables a depleted client must move LastUpdate, or
+// A periodic reset that re-enables a depleted client must be reported, or
 // the panel never reloads and keeps showing the client as disabled (#1287).
 func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 	db := clientTestDB(t)
@@ -282,9 +285,8 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 	if err := db.Model(model.Client{}).Where("id = ?", c.Id).Update("enable", false).Error; err != nil {
 		t.Fatal(err)
 	}
-	LastUpdate = 0
 
-	ids, err := s.ResetClients(db, now)
+	ids, changed, err := s.ResetClients(db, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +297,128 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 	if len(ids) != 1 || ids[0] != 7 {
 		t.Errorf("expected its inbound to be updated, got %v", ids)
 	}
-	if LastUpdate != now {
-		t.Errorf("LastUpdate = %d, want %d so the panel reloads", LastUpdate, now)
+	if !changed {
+		t.Error("the caller is not told, so the panel does not reload")
+	}
+}
+
+// The pages are told of what the jobs changed once it is stored, not before: one
+// that loads in between would take the old rows for the new.
+func TestJobsMarkTheirChanges(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+	noUpdatesYet(t)
+	poll := func() bool {
+		updated, _, _ := (&ConfigService{}).CheckChanges(strconv.FormatInt(updates.previous, 10))
+		return updated
+	}
+	MarkUpdated()
+	if _, err := s.DepleteClients(); err != nil || poll() {
+		t.Errorf("a run that changed nothing: updated=%v %v", poll(), err)
+	}
+	createClient(t, db, &model.Client{Name: "over", Enable: true, Volume: 100, Up: 200, Inbounds: json.RawMessage(`[]`)})
+	if _, err := s.DepleteClients(); err != nil || !poll() {
+		t.Errorf("a depleted client is not announced: %v", err)
+	}
+	updates.previous = updates.last
+	if _, err := s.ResetAllClientsTraffic(); err != nil || !poll() {
+		t.Errorf("a reset of the traffic is not announced: %v", err)
+	}
+}
+
+// Only a client that ran out of volume comes back at its periodic reset. One
+// the operator turned off, or one that has expired, stays disabled and out of
+// its inbounds, while its period still moves on like everyone else's.
+func TestPeriodicResetKeepsOthersDisabled(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	const now = int64(1_000_000)
+	due := model.Client{Enable: true, AutoReset: true, ResetDays: 30, NextReset: now - 1, Inbounds: json.RawMessage(`[7]`)}
+	switchedOff, limited, expired := due, due, due
+	switchedOff.Name, switchedOff.Up = "switched-off", 200
+	limited.Name, limited.Volume, limited.Up = "switched-off-limited", 500, 200
+	expired.Name, expired.Volume, expired.Up, expired.Expiry = "expired", 100, 200, now-1
+	for _, c := range []*model.Client{&switchedOff, &limited, &expired} {
+		createClient(t, db, c)
+	}
+	if err := db.Model(model.Client{}).Where("1 = 1").Update("enable", false).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	ids, _, err := s.ResetClients(db, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 0 {
+		t.Errorf("no client was to be re-enabled, got inbounds %v to update", ids)
+	}
+	for _, c := range []*model.Client{&switchedOff, &limited, &expired} {
+		got := reload(t, db, c.Id)
+		if got.Enable {
+			t.Errorf("%s: re-enabled by the periodic reset", got.Name)
+		}
+		if got.Up != 0 || got.TotalUp != 200 || got.NextReset != now+30*86400 {
+			t.Errorf("%s: period not rolled forward: up=%d total_up=%d next_reset=%d", got.Name, got.Up, got.TotalUp, got.NextReset)
+		}
+	}
+}
+
+// SQLite binds at most 32766 variables per statement, which is 1560 client
+// rows or 6553 change rows. A deplete run with more than that due used to put
+// them all in one statement, fail with "too many SQL variables" and roll
+// back, again every minute, so nobody was disabled for quota or expiry.
+func TestDepleteClientsWritesInBatches(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	const dueForReset, expired = 1600, 6600
+	past := time.Now().Add(-time.Hour).Unix()
+	clients := make([]model.Client, 0, dueForReset+expired)
+	for i := 0; i < dueForReset; i++ {
+		clients = append(clients, model.Client{
+			Name:      fmt.Sprintf("reset-%d", i),
+			Enable:    true,
+			AutoReset: true,
+			ResetDays: 30,
+			Up:        100,
+		})
+	}
+	for i := 0; i < expired; i++ {
+		clients = append(clients, model.Client{
+			Name:   fmt.Sprintf("expired-%d", i),
+			Enable: true,
+			Expiry: past,
+		})
+	}
+	for i := range clients {
+		clients[i].Config = json.RawMessage(`{}`)
+		clients[i].Inbounds = json.RawMessage(`[]`)
+		clients[i].Links = json.RawMessage(`[]`)
+	}
+	if err := db.CreateInBatches(&clients, 500).Error; err != nil {
+		t.Fatalf("creating clients: %v", err)
+	}
+
+	if _, err := s.DepleteClients(); err != nil {
+		t.Fatalf("DepleteClients: %v", err)
+	}
+
+	var count int64
+	db.Model(model.Client{}).Where("auto_reset = true AND up = 0 AND total_up = 100 AND next_reset > 0").Count(&count)
+	if count != dueForReset {
+		t.Errorf("%d of %d due clients were reset", count, dueForReset)
+	}
+	db.Model(model.Client{}).Where("enable = false").Count(&count)
+	if count != expired {
+		t.Errorf("%d of %d expired clients were disabled", count, expired)
+	}
+	db.Model(model.Changes{}).Where("actor = ? AND action = ?", "ResetJob", "reset").Count(&count)
+	if count != dueForReset {
+		t.Errorf("%d reset changes recorded, want %d", count, dueForReset)
+	}
+	db.Model(model.Changes{}).Where("actor = ? AND action = ?", "DepleteJob", "disable").Count(&count)
+	if count != expired {
+		t.Errorf("%d disable changes recorded, want %d", count, expired)
 	}
 }

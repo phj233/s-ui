@@ -30,7 +30,7 @@
 | Subscription Link (link/json/clash + info)| :heavy_check_mark: |
 | Dark/Light Theme                       | :heavy_check_mark: |
 | API Interface                          | :heavy_check_mark: |
-| Multi-Node Management                  | :heavy_check_mark: |
+| Multi-Node Status, Users, Quotas & Subscriptions | :heavy_check_mark: |
 
 ## Supported Platforms
 | Platform | Architecture | Status |
@@ -47,7 +47,9 @@
 
 ## Documentation
 
-Full documentation lives in the [Wiki](https://github.com/alireza0/s-ui/wiki):
+Guides for installation, inbounds, routing, subscription and security: **[docs.alireza0.dev](https://docs.alireza0.dev/docs/s-ui/)** | [فارسی](https://docs.alireza0.dev/fa/docs/s-ui/)
+
+Detailed reference lives in the [Wiki](https://github.com/alireza0/s-ui/wiki):
 
 | Page | Contents |
 |------|----------|
@@ -263,10 +265,18 @@ To run backend (from root folder of repository):
 
 ### Multi-Node Management
 
+Multi-node management is **optional and off by default**. Nothing below runs until
+**Settings → Multi-Region Nodes** is switched on: while it is off, no node page is
+shown, no cron job contacts a remote panel, and client usage and quota checks use
+the same local-only counters as before. Turning it on adds two empty tables
+(`nodes`, `node_clients`) and starts a ten-second reconciliation job.
+
 The panel host is always a local node. To add another region, install a compatible
 S-UI version on that server and create an API token there. In the central panel,
 open **Multi-Region Nodes**, add the remote panel URL and token, test the
 connection, and choose the inbounds that should receive managed clients.
+Node cards show panel reachability, the Sing-box state, host name, panel
+version, and the latest check time.
 
 Enabled remote nodes receive managed clients and appear in the central panel's
 user subscriptions.

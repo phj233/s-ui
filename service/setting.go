@@ -1,11 +1,17 @@
 package service
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/config"
@@ -25,26 +31,19 @@ var CronParser = cron.NewParser(
 	cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor,
 )
 
+// defaultConfig is the sing-box base config a new installation is stored
+// with. Its route rules, DNS servers and DNS rules are kept in tables of their
+// own; a new installation gets the ones in defaultRouteRules and
+// defaultDnsServers (see routing.go), which this config is written to go with.
 var defaultConfig = `{
   "log": {
     "level": "info"
   },
   "dns": {
-    "servers": [],
-    "rules": []
+    "final": "public"
   },
   "route": {
-    "rules": [
-		  {
-        "action": "sniff"
-      },
-      {
-        "protocol": [
-          "dns"
-        ],
-        "action": "hijack-dns"
-      }
-    ]
+    "default_domain_resolver": "local"
   },
   "experimental": {}
 }`
@@ -76,6 +75,7 @@ var defaultValueMap = map[string]string{
 	"webPath":            "/app/",
 	"webURI":             "",
 	"sessionMaxAge":      "0",
+	"trustedProxies":     DefaultTrustedProxies,
 	"trafficAge":         "30",
 	"statsBucketSeconds": "60",
 	"timeLocation":       "Asia/Tehran",
@@ -88,6 +88,7 @@ var defaultValueMap = map[string]string{
 	"subUpdates":         "12",
 	"subEncode":          "true",
 	"subShowInfo":        "false",
+	"subRemarkPrefix":    "true",
 	"subURI":             "",
 	"subJsonExt":         "",
 	"subClashExt":        "",
@@ -96,8 +97,11 @@ var defaultValueMap = map[string]string{
 	"subClashSprtAll":    "false",
 	"subClashUdp":        "false",
 	"maintenance":        "false",
+	"nodesEnabled":       "false",
 	"globalReset":        "",
 	"globalResetLast":    "0",
+	"changesLog":         "true",
+	"changesAge":         "0",
 	"config":             defaultConfig,
 	"version":            config.GetVersion(),
 }
@@ -120,7 +124,11 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 
 	for key, defaultValue := range defaultValueMap {
 		if _, exists := allSetting[key]; !exists {
-			err = s.saveSetting(key, defaultValue)
+			if key == "config" {
+				err = s.ensureConfig()
+			} else {
+				err = s.saveSetting(key, defaultValue)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -145,6 +153,23 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 	}
 
 	return &allSetting, nil
+}
+
+// ensureConfig stores the default base config when none is stored: on a new
+// installation and after the settings were reset. It names the default DNS
+// servers, so the routing tables go back to the defaults with it, in the same
+// transaction: of two callers at once only one finds it missing.
+func (s *SettingService) ensureConfig() error {
+	return database.GetDB().Transaction(func(tx *gorm.DB) error {
+		_, stored, err := storedConfigRow(tx)
+		if err != nil || stored {
+			return err
+		}
+		if err = resetRouting(tx); err != nil {
+			return err
+		}
+		return tx.Create(&model.Setting{Key: "config", Value: defaultValueMap["config"]}).Error
+	})
 }
 
 func (s *SettingService) ResetSettings() error {
@@ -180,16 +205,29 @@ func (s *SettingService) saveSetting(key string, value string) error {
 	setting, err := s.getSetting(key)
 	db := database.GetDB()
 	if database.IsNotFound(err) {
-		return db.Create(&model.Setting{
+		if err = db.Create(&model.Setting{
 			Key:   key,
 			Value: value,
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
 	} else if err != nil {
 		return err
+	} else {
+		setting.Key = key
+		setting.Value = value
+		if err = db.Save(setting).Error; err != nil {
+			return err
+		}
 	}
-	setting.Key = key
-	setting.Value = value
-	return db.Save(setting).Error
+	// Writing the switch is the only way it changes, so the cache is refreshed
+	// here rather than on a timer.
+	if key == "nodesEnabled" {
+		if enabled, parseErr := strconv.ParseBool(value); parseErr == nil {
+			nodesEnabled.Store(enabled)
+		}
+	}
+	return nil
 }
 
 func (s *SettingService) setString(key string, value string) error {
@@ -227,6 +265,10 @@ func (s *SettingService) GetWebDomain() (string, error) {
 	return s.getString("webDomain")
 }
 
+func (s *SettingService) SetWebDomain(webDomain string) error {
+	return s.setString("webDomain", webDomain)
+}
+
 func (s *SettingService) GetPort() (int, error) {
 	return s.getInt("webPort")
 }
@@ -241,6 +283,54 @@ func (s *SettingService) GetCertFile() (string, error) {
 
 func (s *SettingService) GetKeyFile() (string, error) {
 	return s.getString("webKeyFile")
+}
+
+// SetWebCert changes the panel's certificate and key paths; an empty argument
+// keeps the stored value. The pair has to end up both set or both empty, and a
+// set pair has to load: the web server refuses to start otherwise, and this is
+// what an admin reaches for when the panel is already down.
+func (s *SettingService) SetWebCert(certFile, keyFile string) error {
+	cert, err := s.GetCertFile()
+	if err != nil {
+		return err
+	}
+	key, err := s.GetKeyFile()
+	if err != nil {
+		return err
+	}
+	if certFile != "" {
+		if err := s.fileExists(certFile); err != nil {
+			return fmt.Errorf("cert file %s does not exist", certFile)
+		}
+		cert = certFile
+	}
+	if keyFile != "" {
+		if err := s.fileExists(keyFile); err != nil {
+			return fmt.Errorf("key file %s does not exist", keyFile)
+		}
+		key = keyFile
+	}
+	if (cert == "") != (key == "") {
+		return errors.New("TLS needs both a certificate and a key: set both, or clear both to serve HTTP")
+	}
+	if cert != "" {
+		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+			return fmt.Errorf("certificate and key do not load: %v", err)
+		}
+	}
+	return s.setWebCert(cert, key)
+}
+
+// ClearWebCert empties both paths, so the panel serves HTTP from its next start.
+func (s *SettingService) ClearWebCert() error {
+	return s.setWebCert("", "")
+}
+
+func (s *SettingService) setWebCert(cert, key string) error {
+	if err := s.setString("webCertFile", cert); err != nil {
+		return err
+	}
+	return s.setString("webKeyFile", key)
 }
 
 func (s *SettingService) GetWebPath() (string, error) {
@@ -375,6 +465,16 @@ func (s *SettingService) GetSubEncode() (bool, error) {
 	return s.getBool("subEncode")
 }
 
+func (s *SettingService) SubRemarkPrefix(db *gorm.DB) bool {
+	setting := &model.Setting{}
+	value := defaultValueMap["subRemarkPrefix"]
+	if err := db.Model(model.Setting{}).Where("key = ?", "subRemarkPrefix").First(setting).Error; err == nil {
+		value = setting.Value
+	}
+	enabled, err := strconv.ParseBool(value)
+	return err != nil || enabled
+}
+
 func (s *SettingService) GetSubShowInfo() (bool, error) {
 	return s.getBool("subShowInfo")
 }
@@ -434,6 +534,39 @@ func (s *SettingService) SetConfig(config string) error {
 	return s.setString("config", config)
 }
 
+// ConfigStamp identifies the content of a stored config. The panel sends the
+// stamp of the config a page was loaded with back on save, so a page that went
+// stale -- left open across a restore, or in another tab -- cannot write its old
+// config over a newer one (#1374).
+func ConfigStamp(config string) string {
+	sum := sha256.Sum256([]byte(config))
+	return hex.EncodeToString(sum[:8])
+}
+
+// ErrConfigChanged refuses a config save based on a config that is no longer
+// the stored one.
+var ErrConfigChanged = errors.New("the config was changed since this page loaded it: reload the page and make the change again")
+
+// checkConfigBase returns ErrConfigChanged unless base stamps the config
+// stored in tx. An empty base skips the check, for callers that predate it.
+func (s *SettingService) checkConfigBase(tx *gorm.DB, base string) error {
+	if base == "" {
+		return nil
+	}
+	var stored model.Setting
+	if err := tx.Where("key = ?", "config").Limit(1).Find(&stored).Error; err != nil {
+		return err
+	}
+	current := stored.Value
+	if stored.Id == 0 {
+		current = defaultValueMap["config"]
+	}
+	if ConfigStamp(current) != base {
+		return ErrConfigChanged
+	}
+	return nil
+}
+
 func (s *SettingService) SaveConfig(tx *gorm.DB, config json.RawMessage) error {
 	configs, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
@@ -490,6 +623,14 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 			}
 		}
 
+		// A bad entry would only surface at the next panel start, which then
+		// falls back to the default and ignores the operator's proxy.
+		if key == "trustedProxies" {
+			if obj, err = normalizeTrustedProxies(obj); err != nil {
+				return err
+			}
+		}
+
 		// A bad spec used to be accepted here and only logged at the next
 		// panel start, so the reset silently never ran.
 		if key == "globalReset" && obj != "" && obj != "off" {
@@ -506,6 +647,17 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 				if err = tx.Model(model.Setting{}).Where("key = ?", "globalResetLast").Update("value", "0").Error; err != nil {
 					return err
 				}
+			}
+		}
+
+		if key == "changesLog" {
+			if _, err = strconv.ParseBool(obj); err != nil {
+				return common.NewError("invalid changesLog <", obj, ">: must be true or false")
+			}
+		}
+		if key == "changesAge" {
+			if days, convErr := strconv.Atoi(obj); convErr != nil || days < 0 {
+				return common.NewError("invalid changesAge <", obj, ">: must be a whole number of days, 0 to keep every entry")
 			}
 		}
 
@@ -528,6 +680,38 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 			if err := tx.Create(&model.Setting{Key: key, Value: obj}).Error; err != nil {
 				return err
 			}
+		}
+	}
+	// The web and sub servers refuse to start when only one of a cert/key
+	// pair is set, and the per-key checks above cannot see that: a half pair
+	// saved here only fails at the next restart, when the panel is already
+	// down and the operator cannot fix it from the panel. Reject a save that
+	// touches a pair and leaves it half set, with the same message the
+	// servers log, while the operator is still here to act on it.
+	for _, pair := range [][2]string{
+		{"webCertFile", "webKeyFile"},
+		{"subCertFile", "subKeyFile"},
+	} {
+		if _, touched := settings[pair[0]]; !touched {
+			if _, touched := settings[pair[1]]; !touched {
+				continue
+			}
+		}
+		values := make([]string, 2)
+		for i, key := range pair {
+			var row model.Setting
+			if err := tx.Where("key = ?", key).Limit(1).Find(&row).Error; err != nil {
+				return err
+			}
+			values[i] = row.Value
+		}
+		if (values[0] == "") != (values[1] == "") {
+			set, missing := pair[0], pair[1]
+			if values[0] == "" {
+				set, missing = pair[1], pair[0]
+			}
+			return common.NewError("TLS needs both a certificate and a key: ", set,
+				" is set but ", missing, " is empty. Set both to serve HTTPS, or clear both to serve HTTP.")
 		}
 	}
 	return nil
@@ -575,6 +759,36 @@ func (s *SettingService) GetMaintenance() (bool, error) {
 
 func (s *SettingService) SetMaintenance(enabled bool) error {
 	return s.setString("maintenance", strconv.FormatBool(enabled))
+}
+
+// nodesEnabled caches the multi-region node switch. It is read on every
+// client-list and subscription request, and on SQL that runs per client row,
+// where a settings query each time would be a cost paid by installs that never
+// turn the feature on. Zero means "off", so the package default is the safe
+// answer even before the setting has been read.
+var nodesEnabled atomic.Bool
+
+// GetNodesEnabled reads the switch from the database.
+func (s *SettingService) GetNodesEnabled() (bool, error) {
+	return s.getBool("nodesEnabled")
+}
+
+// LoadNodesEnabled refreshes the cache. Called once at startup, and again
+// indirectly through saveSetting whenever the panel writes the switch.
+func (s *SettingService) LoadNodesEnabled() error {
+	enabled, err := s.GetNodesEnabled()
+	if err != nil {
+		return err
+	}
+	nodesEnabled.Store(enabled)
+	return nil
+}
+
+// NodesEnabled reports whether multi-region nodes are turned on. It answers
+// from memory, so callers on the hot path can gate without touching the
+// database. Off is the default and the state of every existing install.
+func NodesEnabled() bool {
+	return nodesEnabled.Load()
 }
 
 func (s *SettingService) fileExists(path string) error {

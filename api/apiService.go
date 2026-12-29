@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"net/http"
 	"runtime"
 	"strconv"
 	"time"
@@ -43,11 +44,12 @@ func (a *ApiService) LoadData(c *gin.Context) {
 
 func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 	data := make(map[string]interface{}, 0)
-	lu := c.Query("lu")
-	isUpdated, err := a.ConfigService.CheckChanges(lu)
+	// time is what the page sends back as lu.
+	isUpdated, current, err := a.ConfigService.CheckChanges(c.Query("lu"))
 	if err != nil {
 		return "", err
 	}
+	data["time"] = current
 	onlines, err := a.StatsService.GetOnlines()
 
 	// Carried on every poll so the panel can keep saying the core is down on
@@ -103,6 +105,18 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 		if err != nil {
 			return "", err
 		}
+		rules, err := a.RouteRuleService.GetAll()
+		if err != nil {
+			return "", err
+		}
+		dnsServers, err := a.DnsServerService.GetAll()
+		if err != nil {
+			return "", err
+		}
+		dnsRules, err := a.DnsRuleService.GetAll()
+		if err != nil {
+			return "", err
+		}
 		subURI, err := a.SettingService.GetFinalSubURI(getHostname(c))
 		if err != nil {
 			return "", err
@@ -112,14 +126,21 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 			return "", err
 		}
 		data["config"] = json.RawMessage(config)
+		data["configStamp"] = service.ConfigStamp(config)
 		data["clients"] = clients
 		data["tls"] = tlsConfigs
 		data["inbounds"] = inbounds
 		data["outbounds"] = outbounds
 		data["endpoints"] = endpoints
 		data["services"] = services
+		data["rules"] = rules
+		data["dnsservers"] = dnsServers
+		data["dnsrules"] = dnsRules
 		data["subURI"] = subURI
 		data["enableTraffic"] = trafficAge > 0
+		// The panel only shows the multi-region node page while the feature is
+		// on, so the switch travels with the load rather than as a setting.
+		data["nodesEnabled"] = service.NodesEnabled()
 		data["onlines"] = onlines
 		data["os"] = runtime.GOOS
 	} else {
@@ -130,7 +151,11 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 }
 
 func (a *ApiService) LoadPartialData(c *gin.Context, objs []string) error {
-	data := make(map[string]interface{}, 0)
+	return a.loadPartial(c, objs, map[string]interface{}{})
+}
+
+// loadPartial adds the objects to data and sends it.
+func (a *ApiService) loadPartial(c *gin.Context, objs []string, data map[string]interface{}) error {
 	id := c.Query("id")
 
 	for _, obj := range objs {
@@ -159,6 +184,24 @@ func (a *ApiService) LoadPartialData(c *gin.Context, objs []string) error {
 				return err
 			}
 			data[obj] = services
+		case "rules":
+			rules, err := a.RouteRuleService.GetAll()
+			if err != nil {
+				return err
+			}
+			data[obj] = rules
+		case "dnsservers":
+			servers, err := a.DnsServerService.GetAll()
+			if err != nil {
+				return err
+			}
+			data[obj] = servers
+		case "dnsrules":
+			rules, err := a.DnsRuleService.GetAll()
+			if err != nil {
+				return err
+			}
+			data[obj] = rules
 		case "tls":
 			tlsConfigs, err := a.TlsService.GetAll()
 			if err != nil {
@@ -180,6 +223,7 @@ func (a *ApiService) LoadPartialData(c *gin.Context, objs []string) error {
 				return err
 			}
 			data[obj] = json.RawMessage(config)
+			data["configStamp"] = service.ConfigStamp(config)
 		case "nodes":
 			nodes, err := a.NodeService.GetAll()
 			if err != nil {
@@ -287,6 +331,11 @@ func (a *ApiService) CheckChanges(c *gin.Context) {
 	jsonObj(c, changes, nil)
 }
 
+func (a *ApiService) DelChanges(c *gin.Context) {
+	err := a.ConfigService.DelChanges()
+	jsonMsg(c, "", err)
+}
+
 func (a *ApiService) GetKeypairs(c *gin.Context) {
 	kType := c.Query("k")
 	options := c.Query("o")
@@ -324,7 +373,16 @@ func (a *ApiService) postActions(c *gin.Context) (string, json.RawMessage, error
 	return string(data["action"]), data["data"], nil
 }
 
+// maxLoginBody bounds the login form: a user name and a password fit in it
+// many times over.
+const maxLoginBody = 64 << 10
+
 func (a *ApiService) Login(c *gin.Context) {
+	// This is the only body the panel parses before a session exists, and
+	// FormValue consumes the whole of it ahead of the lockout check. Left
+	// alone, a multipart form is unbounded: its values pile up in memory and
+	// a file part is written to a temp file without any size limit.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxLoginBody)
 	remoteIP := getRemoteIp(c)
 	loginUser, err := a.UserService.Login(c.Request.FormValue("user"), c.Request.FormValue("pass"), remoteIP)
 	if err != nil {
@@ -357,6 +415,12 @@ func (a *ApiService) ChangePass(c *gin.Context) {
 	newPass := c.Request.FormValue("newPass")
 	err := a.UserService.ChangePass(loginUser, oldPass, newUsername, newPass)
 	if err == nil {
+		// Every session of the account went with the old credentials, this
+		// one included. The caller gets a new one, filed under the new name.
+		sessionMaxAge, _ := a.SettingService.GetSessionMaxAge()
+		if err := SetLoginUser(c, newUsername, sessionMaxAge); err != nil {
+			logger.Warning("unable to renew the session after a credentials change: ", err)
+		}
 		logger.Info("change user credentials success")
 		jsonMsg(c, "save", nil)
 	} else {
@@ -371,13 +435,14 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 	act := c.Request.FormValue("action")
 	data := c.Request.FormValue("data")
 	initUsers := c.Request.FormValue("initUsers")
+	configBase := c.Request.FormValue("configBase")
 	var objs []string
 	var err error
 	if obj == "nodes" {
 		err = a.NodeService.Save(act, json.RawMessage(data), c.Request.Host)
 		objs = []string{"nodes"}
 	} else {
-		objs, err = a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname)
+		objs, err = a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname, configBase)
 	}
 	if err != nil {
 		jsonMsg(c, "save", err)
@@ -388,26 +453,53 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 			logger.Warning("remote node client sync failed after ", obj, " save: ", syncErr)
 		}
 	}
-	err = a.LoadPartialData(c, objs)
+	answer := map[string]interface{}{}
+	if seen, ok := a.ConfigService.SeenAfterSave(c.Request.FormValue("lu")); ok {
+		answer["time"] = seen
+	}
+	err = a.loadPartial(c, objs, answer)
 	if err != nil {
 		jsonMsg(c, obj, err)
 	}
 }
 
+// ProbeNode checks a remote panel and returns its available inbounds.
 func (a *ApiService) ProbeNode(c *gin.Context) {
 	info, err := a.NodeService.Probe(c.Request.FormValue("apiUrl"), c.Request.FormValue("token"))
 	jsonObj(c, info, err)
 }
 
+// SyncNodes reconciles remote clients, traffic, and shared quotas on demand.
 func (a *ApiService) SyncNodes(c *gin.Context) {
 	jsonMsg(c, "syncNodes", a.NodeService.SyncAll())
 }
 
+// SetNodeMaintenance controls the sing-box core on a registered remote node.
+func (a *ApiService) SetNodeMaintenance(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Request.FormValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		jsonMsg(c, "maintenance", common.NewError("missing or invalid parameter: id"))
+		return
+	}
+	enabled, err := strconv.ParseBool(c.Request.FormValue("enable"))
+	if err != nil {
+		jsonMsg(c, "maintenance", common.NewError("missing or invalid parameter: enable"))
+		return
+	}
+	action := "startCore"
+	if enabled {
+		action = "stopCore"
+	}
+	jsonMsg(c, action, a.NodeService.SetMaintenance(uint(id), enabled))
+}
+
+// GetNodeClients exposes local clients to the managing panel for synchronization.
 func (a *ApiService) GetNodeClients(c *gin.Context) {
 	clients, err := a.ClientService.GetAll()
 	jsonObj(c, map[string]interface{}{"clients": clients}, err)
 }
 
+// ApplyNodeQuotas applies central quota and enable state to remote clients.
 func (a *ApiService) ApplyNodeQuotas(c *gin.Context) {
 	var quotas []service.NodeQuota
 	if err := json.Unmarshal([]byte(c.Request.FormValue("data")), &quotas); err != nil {
@@ -421,6 +513,7 @@ func (a *ApiService) ApplyNodeQuotas(c *gin.Context) {
 	jsonMsg(c, "applyNodeQuotas", err)
 }
 
+// ResetNodeClientTraffic clears selected remote counters after a central reset.
 func (a *ApiService) ResetNodeClientTraffic(c *gin.Context) {
 	var ids []uint
 	if err := json.Unmarshal([]byte(c.Request.FormValue("ids")), &ids); err != nil {
@@ -460,7 +553,7 @@ func (a *ApiService) ResetTraffic(c *gin.Context) {
 		return
 	}
 	if len(inboundIds) > 0 {
-		err = a.InboundService.UpdateInboundsUsers(database.GetDB(), inboundIds)
+		err = a.InboundService.SyncInboundsUsers(inboundIds)
 	}
 	if nodeErr := a.NodeService.ResetAllManagedTraffic(); nodeErr != nil {
 		logger.Warning("reset managed node traffic failed: ", nodeErr)
@@ -487,8 +580,61 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	err = database.ImportDB(file)
-	jsonMsg(c, "", err)
+	before, beforeErr := a.panelAddress()
+	// clearedTls names the cert/key settings the import emptied because this
+	// server cannot load them; the panel comes back on HTTP for those.
+	cleared, err := database.ImportDB(file)
+	if err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
+	if cleared == nil {
+		cleared = []string{}
+	}
+	// Every open page now holds data the restore replaced: make their next
+	// poll fetch it all again. The restart keeps this process (#1374).
+	service.MarkUpdated()
+	result := gin.H{"clearedTls": cleared}
+	// The backup brings its own port, path, domain and certificates, so after
+	// the restart the panel may answer somewhere else. Say where, so the page
+	// can follow it instead of reloading an address nothing listens on.
+	if after, afterErr := a.panelAddress(); afterErr == nil {
+		result["panel"] = after
+		result["panelMoved"] = beforeErr == nil && before != after
+	}
+	jsonObj(c, result, nil)
+}
+
+// panelAddress is where the web server listens, as the settings describe it.
+type panelAddress struct {
+	Domain string `json:"domain"`
+	Port   int    `json:"port"`
+	Path   string `json:"path"`
+	TLS    bool   `json:"tls"`
+}
+
+func (a *ApiService) panelAddress() (panelAddress, error) {
+	var addr panelAddress
+	var err error
+	if addr.Domain, err = a.SettingService.GetWebDomain(); err != nil {
+		return addr, err
+	}
+	if addr.Port, err = a.SettingService.GetPort(); err != nil {
+		return addr, err
+	}
+	if addr.Path, err = a.SettingService.GetWebPath(); err != nil {
+		return addr, err
+	}
+	certFile, err := a.SettingService.GetCertFile()
+	if err != nil {
+		return addr, err
+	}
+	keyFile, err := a.SettingService.GetKeyFile()
+	if err != nil {
+		return addr, err
+	}
+	addr.TLS = certFile != "" && keyFile != ""
+	return addr, nil
 }
 
 func (a *ApiService) Logout(c *gin.Context) {
@@ -496,8 +642,7 @@ func (a *ApiService) Logout(c *gin.Context) {
 	if loginUser != "" {
 		logger.Infof("user %s logout", loginUser)
 	}
-	ClearSession(c)
-	jsonMsg(c, "", nil)
+	jsonMsg(c, "", ClearSession(c))
 }
 
 func (a *ApiService) LoadTokens() ([]byte, error) {
@@ -531,7 +676,7 @@ func (a *ApiService) DeleteToken(c *gin.Context) {
 }
 
 func (a *ApiService) GetSingboxConfig(c *gin.Context) {
-	rawConfig, err := a.ConfigService.GetConfig("")
+	rawConfig, err := a.ConfigService.GetConfig()
 	if err != nil {
 		c.Status(400)
 		c.Writer.WriteString(err.Error())

@@ -27,8 +27,8 @@ permissions:
   issues: write
 
 env:
-  FEATURE_BRANCH: feature/multi-region-nodes
-  SUBMODULE_BRANCH: feature/multi-region-nodes
+  FEATURE_BRANCH: main
+  SUBMODULE_BRANCH: main
 
 jobs:
   sync:

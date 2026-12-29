@@ -10,16 +10,19 @@ import (
 	"strings"
 	"time"
 
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
+// NodeService manages remote panels, client synchronization, and shared quotas.
 type NodeService struct{}
 
+// RemoteInbound identifies an inbound that can host managed clients.
 type RemoteInbound struct {
 	Id         uint   `json:"id"`
 	Type       string `json:"type"`
@@ -27,11 +30,13 @@ type RemoteInbound struct {
 	ListenPort int    `json:"listen_port"`
 }
 
+// RemoteNodeInfo contains the subscription address and inbounds returned by a node.
 type RemoteNodeInfo struct {
 	SubURI   string          `json:"subUri"`
 	Inbounds []RemoteInbound `json:"inbounds"`
 }
 
+// NodeQuota is the allowance sent from the central panel to a remote panel.
 type NodeQuota struct {
 	Id     uint  `json:"id"`
 	Enable bool  `json:"enable"`
@@ -47,12 +52,30 @@ type nodeAPIResponse struct {
 
 var nodeAPIClient = &http.Client{Timeout: 8 * time.Second}
 
+// GetAll returns registered remote panels.
 func (s *NodeService) GetAll() (*[]model.Node, error) {
 	var nodes []model.Node
 	err := database.GetDB().Order("id").Find(&nodes).Error
+	// A previous success is stale if the reconciler has stopped checking the node.
+	cutoff := time.Now().Add(-time.Minute).Unix()
+	for i := range nodes {
+		if nodes[i].LastCheckedAt < cutoff {
+			nodes[i].Online = false
+		}
+	}
 	return &nodes, err
 }
 
+// SetMaintenance starts or stops the core on a registered remote panel.
+func (s *NodeService) SetMaintenance(id uint, enabled bool) error {
+	var node model.Node
+	if err := database.GetDB().First(&node, id).Error; err != nil {
+		return err
+	}
+	return callNodeAPI(node.APIURL, node.Token, http.MethodPost, "maintenance", url.Values{"enable": {fmt.Sprintf("%t", enabled)}}, nil)
+}
+
+// Save registers, updates, or removes a remote panel and its managed clients.
 func (s *NodeService) Save(act string, data json.RawMessage, requestHost string) error {
 	switch act {
 	case "new", "edit":
@@ -60,79 +83,19 @@ func (s *NodeService) Save(act string, data json.RawMessage, requestHost string)
 		if err := json.Unmarshal(data, &node); err != nil {
 			return err
 		}
-		node.Name = strings.TrimSpace(node.Name)
-		if node.Name == "" {
-			return common.NewError("node name must not be empty")
-		}
-		remoteURL, err := normalizeNodeURL(node.APIURL)
-		if err != nil {
-			return err
-		}
-		node.APIURL = remoteURL.String()
-		localURL, err := url.Parse("http://" + requestHost)
-		if err == nil && strings.EqualFold(remoteURL.Hostname(), localURL.Hostname()) {
-			return common.NewError("this panel's server is already included as the local node")
-		}
-		var duplicates int64
-		query := database.GetDB().Model(&model.Node{}).Where("api_url = ?", node.APIURL)
-		if node.Id > 0 {
-			query = query.Where("id <> ?", node.Id)
-		}
-		if err := query.Count(&duplicates).Error; err != nil {
-			return err
-		}
-		if duplicates > 0 {
-			return common.NewError("this remote panel is already registered")
-		}
-		node.Token = strings.TrimSpace(node.Token)
-		if node.Token == "" {
-			return common.NewError("node API token must not be empty")
-		}
-		info, err := s.Probe(node.APIURL, node.Token)
-		if err != nil {
-			return err
-		}
-		if info.SubURI != "" {
-			node.SubURI = info.SubURI
-		}
-		var tags []string
-		if len(node.InboundTags) > 0 {
-			if err = json.Unmarshal(node.InboundTags, &tags); err != nil {
-				return common.NewError("invalid inbound tags: ", err)
-			}
-		}
-		if len(tags) == 0 {
-			for _, inbound := range info.Inbounds {
-				tags = append(tags, inbound.Tag)
-			}
-		}
-		knownTags := make(map[string]bool, len(info.Inbounds))
-		for _, inbound := range info.Inbounds {
-			knownTags[inbound.Tag] = true
-		}
-		uniqueTags := make([]string, 0, len(tags))
-		seenTags := make(map[string]bool, len(tags))
-		for _, tag := range tags {
-			if !knownTags[tag] {
-				return common.NewErrorf("remote inbound %q does not exist", tag)
-			}
-			if seenTags[tag] {
-				continue
-			}
-			seenTags[tag] = true
-			uniqueTags = append(uniqueTags, tag)
-		}
-		if node.Enabled && len(uniqueTags) == 0 {
-			return common.NewError("select at least one remote inbound")
-		}
-		node.InboundTags, err = json.Marshal(uniqueTags)
-		if err != nil {
-			return err
-		}
 		if act == "edit" && node.Id == 0 {
 			return common.NewError("node ID is required")
 		}
-		return database.GetDB().Save(&node).Error
+		if err := s.prepareNode(&node, requestHost); err != nil {
+			return err
+		}
+		if act == "new" {
+			return database.GetDB().Select("Name", "APIURL", "Token", "InboundTags", "SubURI", "Enabled").Create(&node).Error
+		}
+		return database.GetDB().Model(&model.Node{}).Where("id = ?", node.Id).Updates(map[string]interface{}{
+			"name": node.Name, "api_url": node.APIURL, "token": node.Token,
+			"inbound_tags": node.InboundTags, "sub_uri": node.SubURI, "enabled": node.Enabled,
+		}).Error
 	case "del":
 		var id uint
 		if err := json.Unmarshal(data, &id); err != nil {
@@ -156,6 +119,87 @@ func (s *NodeService) Save(act string, data json.RawMessage, requestHost string)
 	}
 }
 
+func (s *NodeService) prepareNode(node *model.Node, requestHost string) error {
+	node.Name = strings.TrimSpace(node.Name)
+	if node.Name == "" {
+		return common.NewError("node name must not be empty")
+	}
+	remoteURL, err := normalizeNodeURL(node.APIURL)
+	if err != nil {
+		return err
+	}
+	node.APIURL = remoteURL.String()
+	localURL, err := url.Parse("http://" + requestHost)
+	if err == nil && strings.EqualFold(remoteURL.Hostname(), localURL.Hostname()) {
+		return common.NewError("this panel's server is already included as the local node")
+	}
+	var duplicates int64
+	query := database.GetDB().Model(&model.Node{}).Where("api_url = ?", node.APIURL)
+	if node.Id > 0 {
+		query = query.Where("id <> ?", node.Id)
+	}
+	if err := query.Count(&duplicates).Error; err != nil {
+		return err
+	}
+	if duplicates > 0 {
+		return common.NewError("this remote panel is already registered")
+	}
+	node.Token = strings.TrimSpace(node.Token)
+	if node.Token == "" {
+		return common.NewError("node API token must not be empty")
+	}
+	info, err := s.Probe(node.APIURL, node.Token)
+	if err != nil {
+		return err
+	}
+	if info.SubURI != "" {
+		node.SubURI = info.SubURI
+	}
+	tags, _, err := selectedNodeInbounds(node.InboundTags, info.Inbounds, true)
+	if err != nil {
+		return err
+	}
+	if node.Enabled && len(tags) == 0 {
+		return common.NewError("select at least one remote inbound")
+	}
+	node.InboundTags, err = json.Marshal(tags)
+	return err
+}
+
+func selectedNodeInbounds(raw json.RawMessage, inbounds []RemoteInbound, selectAll bool) ([]string, []uint, error) {
+	var tags []string
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &tags); err != nil {
+			return nil, nil, common.NewError("invalid inbound tags: ", err)
+		}
+	}
+	if len(tags) == 0 && selectAll {
+		for _, inbound := range inbounds {
+			tags = append(tags, inbound.Tag)
+		}
+	}
+	known := make(map[string]uint, len(inbounds))
+	for _, inbound := range inbounds {
+		known[inbound.Tag] = inbound.Id
+	}
+	selectedTags := make([]string, 0, len(tags))
+	selectedIDs := make([]uint, 0, len(tags))
+	seen := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		id, exists := known[tag]
+		if !exists {
+			return nil, nil, common.NewErrorf("remote inbound %q does not exist", tag)
+		}
+		if !seen[tag] {
+			seen[tag] = true
+			selectedTags = append(selectedTags, tag)
+			selectedIDs = append(selectedIDs, id)
+		}
+	}
+	return selectedTags, selectedIDs, nil
+}
+
+// Probe verifies that a remote panel supports node synchronization and lists its inbounds.
 func (s *NodeService) Probe(apiURL, token string) (*RemoteNodeInfo, error) {
 	base, err := normalizeNodeURL(apiURL)
 	if err != nil {
@@ -201,14 +245,18 @@ func callNodeAPI(baseURL, token, method, action string, form url.Values, target 
 	base.Path += "/apiv2/" + action
 	var body io.Reader
 	if form != nil {
-		body = strings.NewReader(form.Encode())
+		if method == http.MethodGet {
+			base.RawQuery = form.Encode()
+		} else {
+			body = strings.NewReader(form.Encode())
+		}
 	}
 	req, err := http.NewRequest(method, base.String(), body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Token", token)
-	if form != nil {
+	if body != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	resp, err := nodeAPIClient.Do(req)
@@ -237,7 +285,12 @@ func callNodeAPI(baseURL, token, method, action string, form url.Values, target 
 	return nil
 }
 
+// RemoteSubscriptionURLs returns subscription links for nodes hosting a client.
+// Unavailable nodes are skipped so healthy nodes remain in the subscription.
 func (s *NodeService) RemoteSubscriptionURLs(clientID uint, clientName string) ([]string, error) {
+	if !NodesEnabled() {
+		return nil, nil
+	}
 	var nodes []model.Node
 	db := database.GetDB()
 	mappedNodes := db.Model(&model.NodeClient{}).Select("node_id").Where("client_id = ?", clientID)
@@ -250,15 +303,18 @@ func (s *NodeService) RemoteSubscriptionURLs(clientID uint, clientName string) (
 		if base == "" {
 			info, err := s.Probe(node.APIURL, node.Token)
 			if err != nil {
+				logger.Warning("skip subscription for node ", node.Name, ": ", err)
 				continue
 			}
 			base = info.SubURI
 		}
 		if base == "" {
+			logger.Warning("skip subscription for node ", node.Name, ": subscription URL is empty")
 			continue
 		}
 		uri, err := url.JoinPath(base, clientName)
 		if err != nil {
+			logger.Warning("skip subscription for node ", node.Name, ": ", err)
 			continue
 		}
 		urls = append(urls, uri)
@@ -266,7 +322,11 @@ func (s *NodeService) RemoteSubscriptionURLs(clientID uint, clientName string) (
 	return urls, nil
 }
 
+// SyncAllClients mirrors local clients to enabled nodes and disables managed clients on disabled nodes.
 func (s *NodeService) SyncAllClients() error {
+	if !NodesEnabled() {
+		return nil
+	}
 	var nodes []model.Node
 	if err := database.GetDB().Order("id").Find(&nodes).Error; err != nil {
 		return err
@@ -294,6 +354,7 @@ func (s *NodeService) SyncAllClients() error {
 	return nil
 }
 
+// SyncAll reconciles remote clients, their traffic snapshots, and shared quotas.
 func (s *NodeService) SyncAll() error {
 	var failures []string
 	if err := s.SyncAllClients(); err != nil {
@@ -312,6 +373,7 @@ func (s *NodeService) SyncAll() error {
 	return nil
 }
 
+// ClearNodeErrors removes stale node errors after a successful reconciliation.
 func (s *NodeService) ClearNodeErrors() {
 	if err := database.GetDB().Model(&model.Node{}).Where("last_error <> ''").Update("last_error", "").Error; err != nil {
 		logger.Warning("clear node sync errors failed: ", err)
@@ -368,23 +430,12 @@ func (s *NodeService) syncNodeClients(node model.Node, clients []model.Client) e
 	if err := callNodeAPI(node.APIURL, node.Token, http.MethodGet, "inbounds", nil, &inboundResponse); err != nil {
 		return err
 	}
-	var tags []string
-	if err := json.Unmarshal(node.InboundTags, &tags); err != nil {
+	_, sync.inboundIDs, err = selectedNodeInbounds(node.InboundTags, inboundResponse.Inbounds, false)
+	if err != nil {
 		return err
 	}
-	if len(tags) == 0 {
+	if len(sync.inboundIDs) == 0 {
 		return fmt.Errorf("select at least one inbound")
-	}
-	inboundByTag := make(map[string]uint, len(inboundResponse.Inbounds))
-	for _, inbound := range inboundResponse.Inbounds {
-		inboundByTag[inbound.Tag] = inbound.Id
-	}
-	for _, tag := range tags {
-		id, found := inboundByTag[tag]
-		if !found {
-			return fmt.Errorf("remote inbound %q no longer exists", tag)
-		}
-		sync.inboundIDs = append(sync.inboundIDs, id)
 	}
 	var mappings []model.NodeClient
 	if err := database.GetDB().Where("node_id = ?", node.Id).Find(&mappings).Error; err != nil {
@@ -472,11 +523,13 @@ func (sync nodeClientSync) save(client model.Client, mapping model.NodeClient) e
 			return fmt.Errorf("remote panel did not return the new client %q", client.Name)
 		}
 	}
+	// Existing reset markers must survive until refreshNodeUsage compares them
+	// with the local counters and applies a matching reset on the remote node.
 	return database.GetDB().Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "node_id"}, {Name: "client_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"remote_client_id", "up", "down", "total_up", "total_down",
-			"central_total_up", "central_total_down", "central_up", "central_down", "central_next_reset", "updated_at",
+			"updated_at",
 		}),
 	}).Create(&model.NodeClient{
 		NodeId: sync.node.Id, ClientId: client.Id, RemoteClientId: remoteID,
@@ -494,6 +547,26 @@ func (s *NodeService) remoteClients(node model.Node) ([]model.Client, error) {
 		return nil, err
 	}
 	return result.Clients, nil
+}
+
+func (s *NodeService) nodeUsageSnapshot(node model.Node) ([]model.NodeClient, map[uint]model.Client, error) {
+	remotes, err := s.remoteClients(node)
+	if err != nil {
+		return nil, nil, err
+	}
+	var mappings []model.NodeClient
+	if err := database.GetDB().Where("node_id = ?", node.Id).Find(&mappings).Error; err != nil {
+		return nil, nil, err
+	}
+	return mappings, clientsByID(remotes), nil
+}
+
+func (s *NodeService) resetRemoteClientTraffic(node model.Node, ids []uint) error {
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	return callNodeAPI(node.APIURL, node.Token, http.MethodPost, "resetNodeClientTraffic", url.Values{"ids": {string(encoded)}}, nil)
 }
 
 func clientsByID(clients []model.Client) map[uint]model.Client {
@@ -516,78 +589,128 @@ func (s *NodeService) recordNodeStatus(id uint, err error) {
 	}
 }
 
+func (s *NodeService) refreshNodeStatus(node model.Node) error {
+	var status struct {
+		Sys struct {
+			HostName   string `json:"hostName"`
+			AppVersion string `json:"appVersion"`
+		} `json:"sys"`
+		Sbd struct {
+			Running bool `json:"running"`
+		} `json:"sbd"`
+	}
+	err := callNodeAPI(node.APIURL, node.Token, http.MethodGet, "status", url.Values{"r": {"sys,sbd"}}, &status)
+	now := time.Now().Unix()
+	values := map[string]interface{}{"online": err == nil, "last_checked_at": now}
+	if err == nil {
+		values["host_name"] = status.Sys.HostName
+		values["app_version"] = status.Sys.AppVersion
+		values["core_running"] = status.Sbd.Running
+		values["last_seen_at"] = now
+	}
+	if updateErr := database.GetDB().Model(&model.Node{}).Where("id = ?", node.Id).Updates(values).Error; updateErr != nil {
+		return updateErr
+	}
+	return err
+}
+
+type nodeUsage struct {
+	ClientId  uint
+	Up        int64
+	Down      int64
+	TotalUp   int64
+	TotalDown int64
+}
+
+func (u nodeUsage) addTo(client *model.Client) {
+	client.Up += u.Up
+	client.Down += u.Down
+	client.TotalUp += u.TotalUp
+	client.TotalDown += u.TotalDown
+}
+
+func loadNodeUsage(clientID *uint) ([]nodeUsage, error) {
+	query := `SELECT nc.client_id, SUM(nc.up) AS up, SUM(nc.down) AS down,
+		SUM(nc.total_up) AS total_up, SUM(nc.total_down) AS total_down
+		FROM node_clients nc JOIN nodes n ON n.id = nc.node_id
+		WHERE n.enabled = ?`
+	args := []interface{}{true}
+	if clientID != nil {
+		query += " AND nc.client_id = ?"
+		args = append(args, *clientID)
+	}
+	query += " GROUP BY nc.client_id"
+	var usages []nodeUsage
+	err := database.GetDB().Raw(query, args...).Scan(&usages).Error
+	return usages, err
+}
+
 // AggregateRemoteUsage adds each enabled node's latest traffic snapshot to the
 // local counters returned by the admin API. The database's local counters stay
 // separate so periodic resets and quota enforcement remain well-defined.
 func (s *NodeService) AggregateRemoteUsage(clients *[]model.Client) error {
+	if !NodesEnabled() {
+		return nil
+	}
 	if len(*clients) == 0 {
 		return nil
 	}
-	type usage struct {
-		ClientId  uint
-		Up        int64
-		Down      int64
-		TotalUp   int64
-		TotalDown int64
-	}
-	var usages []usage
-	if err := database.GetDB().Raw(`SELECT nc.client_id, SUM(nc.up) AS up, SUM(nc.down) AS down,
-		SUM(nc.total_up) AS total_up, SUM(nc.total_down) AS total_down
-		FROM node_clients nc JOIN nodes n ON n.id = nc.node_id
-		WHERE n.enabled = ? GROUP BY nc.client_id`, true).Scan(&usages).Error; err != nil {
+	usages, err := loadNodeUsage(nil)
+	if err != nil {
 		return err
 	}
-	byClient := make(map[uint]usage, len(usages))
+	byClient := make(map[uint]nodeUsage, len(usages))
 	for _, value := range usages {
 		byClient[value.ClientId] = value
 	}
 	for i := range *clients {
 		if value, ok := byClient[(*clients)[i].Id]; ok {
-			(*clients)[i].Up += value.Up
-			(*clients)[i].Down += value.Down
-			(*clients)[i].TotalUp += value.TotalUp
-			(*clients)[i].TotalDown += value.TotalDown
+			value.addTo(&(*clients)[i])
 		}
 	}
 	return nil
 }
 
+// AggregateClientUsage adds remote traffic to a subscription's client counters.
 func (s *NodeService) AggregateClientUsage(client *model.Client) error {
-	var value struct {
-		Up        int64
-		Down      int64
-		TotalUp   int64
-		TotalDown int64
+	if !NodesEnabled() {
+		return nil
 	}
-	if err := database.GetDB().Raw(`SELECT SUM(nc.up) AS up, SUM(nc.down) AS down,
-		SUM(nc.total_up) AS total_up, SUM(nc.total_down) AS total_down
-		FROM node_clients nc JOIN nodes n ON n.id = nc.node_id
-		WHERE nc.client_id = ? AND n.enabled = ?`, client.Id, true).Scan(&value).Error; err != nil {
+	usages, err := loadNodeUsage(&client.Id)
+	if err != nil {
 		return err
 	}
-	client.Up += value.Up
-	client.Down += value.Down
-	client.TotalUp += value.TotalUp
-	client.TotalDown += value.TotalDown
+	if len(usages) > 0 {
+		usages[0].addTo(client)
+	}
 	return nil
 }
 
 // RefreshRemoteUsage polls each registered S-UI node, updates its managed user
 // counters, and carries central periodic resets over to that node.
 func (s *NodeService) RefreshRemoteUsage() error {
+	if !NodesEnabled() {
+		return nil
+	}
 	var nodes []model.Node
 	if err := database.GetDB().Where("enabled = ?", true).Order("id").Find(&nodes).Error; err != nil {
 		return err
 	}
 	var clients []model.Client
-	if err := database.GetDB().Find(&clients).Error; err != nil {
+	if err := database.GetDB().Order("id").Find(&clients).Error; err != nil {
 		return err
 	}
 	localByID := clientsByID(clients)
 	var failures []string
 	for _, node := range nodes {
-		if err := s.refreshNodeUsage(node, localByID); err != nil {
+		if err := s.refreshNodeStatus(node); err != nil {
 			s.recordNodeStatus(node.Id, err)
+			failures = append(failures, node.Name+": "+err.Error())
+			continue
+		}
+		err := s.refreshNodeUsage(node, clients, localByID)
+		s.recordNodeStatus(node.Id, err)
+		if err != nil {
 			failures = append(failures, node.Name+": "+err.Error())
 		}
 	}
@@ -597,40 +720,34 @@ func (s *NodeService) RefreshRemoteUsage() error {
 	return nil
 }
 
-func (s *NodeService) refreshNodeUsage(node model.Node, localByID map[uint]model.Client) error {
-	remotes, err := s.remoteClients(node)
+func nodeNeedsClientSync(node model.Node, mappings []model.NodeClient, remoteByID, localByID map[uint]model.Client) bool {
+	if node.LastError != "" {
+		return true
+	}
+	mappedLocal := make(map[uint]bool, len(mappings))
+	for _, mapping := range mappings {
+		if _, localExists := localByID[mapping.ClientId]; !localExists {
+			return true
+		}
+		if _, remoteExists := remoteByID[mapping.RemoteClientId]; !remoteExists {
+			return true
+		}
+		mappedLocal[mapping.ClientId] = true
+	}
+	return len(mappedLocal) < len(localByID)
+}
+
+func (s *NodeService) refreshNodeUsage(node model.Node, clients []model.Client, localByID map[uint]model.Client) error {
+	mappings, remoteByID, err := s.nodeUsageSnapshot(node)
 	if err != nil {
 		return err
 	}
-	remoteByID := clientsByID(remotes)
-	var mappings []model.NodeClient
-	if err := database.GetDB().Where("node_id = ?", node.Id).Find(&mappings).Error; err != nil {
-		return err
-	}
-	missingManagedUser := false
-	for _, mapping := range mappings {
-		if _, localExists := localByID[mapping.ClientId]; !localExists {
-			continue
-		}
-		if _, remoteExists := remoteByID[mapping.RemoteClientId]; !remoteExists {
-			missingManagedUser = true
-			break
-		}
-	}
-	if missingManagedUser {
-		clients := make([]model.Client, 0, len(localByID))
-		for _, client := range localByID {
-			clients = append(clients, client)
-		}
+	if nodeNeedsClientSync(node, mappings, remoteByID, localByID) {
 		if err := s.syncNodeClients(node, clients); err != nil {
 			return err
 		}
-		remotes, err = s.remoteClients(node)
+		mappings, remoteByID, err = s.nodeUsageSnapshot(node)
 		if err != nil {
-			return err
-		}
-		remoteByID = clientsByID(remotes)
-		if err := database.GetDB().Where("node_id = ?", node.Id).Find(&mappings).Error; err != nil {
 			return err
 		}
 	}
@@ -640,23 +757,27 @@ func (s *NodeService) refreshNodeUsage(node model.Node, localByID map[uint]model
 		if !ok {
 			continue
 		}
-		if local.TotalUp > mapping.CentralTotalUp || local.TotalDown > mapping.CentralTotalDown ||
+		if mapping.CentralUp < 0 || mapping.CentralDown < 0 ||
+			local.TotalUp > mapping.CentralTotalUp || local.TotalDown > mapping.CentralTotalDown ||
 			local.Up < mapping.CentralUp || local.Down < mapping.CentralDown ||
 			(local.NextReset != mapping.CentralNextReset && (local.NextReset > 0 || mapping.CentralNextReset > 0)) {
 			resetIDs = append(resetIDs, mapping.RemoteClientId)
 		}
 	}
 	if len(resetIDs) > 0 {
-		encoded, _ := json.Marshal(resetIDs)
-		if err := callNodeAPI(node.APIURL, node.Token, http.MethodPost, "resetNodeClientTraffic", url.Values{"ids": {string(encoded)}}, nil); err != nil {
+		if err := s.resetRemoteClientTraffic(node, resetIDs); err != nil {
 			return err
 		}
-		remotes, err = s.remoteClients(node)
+		remotes, err := s.remoteClients(node)
 		if err != nil {
 			return err
 		}
 		remoteByID = clientsByID(remotes)
 	}
+	return s.recordNodeUsage(mappings, remoteByID, localByID)
+}
+
+func (s *NodeService) recordNodeUsage(mappings []model.NodeClient, remoteByID, localByID map[uint]model.Client) error {
 	usageChanged := false
 	for _, mapping := range mappings {
 		local, ok := localByID[mapping.ClientId]
@@ -684,12 +805,16 @@ func (s *NodeService) refreshNodeUsage(node model.Node, localByID map[uint]model
 		}
 	}
 	if usageChanged {
-		LastUpdate = time.Now().Unix()
+		MarkUpdated()
 	}
 	return nil
 }
 
+// ResetAllManagedTraffic applies a central global reset to managed remote clients.
 func (s *NodeService) ResetAllManagedTraffic() error {
+	if !NodesEnabled() {
+		return nil
+	}
 	var nodes []model.Node
 	if err := database.GetDB().Where("enabled = ?", true).Order("id").Find(&nodes).Error; err != nil {
 		return err
@@ -713,8 +838,7 @@ func (s *NodeService) ResetAllManagedTraffic() error {
 		for _, mapping := range mappings {
 			ids = append(ids, mapping.RemoteClientId)
 		}
-		encoded, _ := json.Marshal(ids)
-		if err := callNodeAPI(node.APIURL, node.Token, http.MethodPost, "resetNodeClientTraffic", url.Values{"ids": {string(encoded)}}, nil); err != nil {
+		if err := s.resetRemoteClientTraffic(node, ids); err != nil {
 			s.recordNodeStatus(node.Id, err)
 			failures = append(failures, node.Name+": "+err.Error())
 			continue
@@ -724,10 +848,17 @@ func (s *NodeService) ResetAllManagedTraffic() error {
 			if !ok {
 				continue
 			}
-			if err := database.GetDB().Model(&model.NodeClient{}).Where("id = ?", mapping.Id).Updates(map[string]interface{}{
-				"central_total_up": local.TotalUp, "central_total_down": local.TotalDown,
-				"central_up": local.Up, "central_down": local.Down,
+			if err := database.GetDB().Model(&model.NodeClient{}).Where("id = ?", mapping.Id).UpdateColumns(map[string]interface{}{
+				"up":                 0,
+				"down":               0,
+				"total_up":           gorm.Expr("total_up + up"),
+				"total_down":         gorm.Expr("total_down + down"),
+				"central_total_up":   local.TotalUp,
+				"central_total_down": local.TotalDown,
+				"central_up":         local.Up,
+				"central_down":       local.Down,
 				"central_next_reset": local.NextReset,
+				"updated_at":         time.Now().Unix(),
 			}).Error; err != nil {
 				failures = append(failures, node.Name+": update traffic reset marker: "+err.Error())
 			}
@@ -743,6 +874,9 @@ func (s *NodeService) ResetAllManagedTraffic() error {
 // usage already recorded on that node. A ten-second reconciler keeps all nodes
 // drawing from the same allowance, with a short reporting-window overshoot.
 func (s *NodeService) SyncSharedQuotas() error {
+	if !NodesEnabled() {
+		return nil
+	}
 	var nodes []model.Node
 	if err := database.GetDB().Where("enabled = ?", true).Order("id").Find(&nodes).Error; err != nil {
 		return err

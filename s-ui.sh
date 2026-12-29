@@ -68,13 +68,18 @@ confirm() {
     fi
 }
 
-confirm_restart() {
-    confirm "Restart the ${1} service" "y"
-    if [[ $? == 0 ]]; then
-        restart
-    else
-        show_menu
-    fi
+# wait_status polls the service for up to ten seconds until check_status
+# returns the wanted code (0 running, 1 stopped). A single look after two
+# seconds reported a failure for a service that was only slow to come up.
+wait_status() {
+    for _ in 1 2 3 4 5; do
+        sleep 2
+        check_status "$1"
+        if [[ $? == "$2" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 before_show_menu() {
@@ -82,9 +87,44 @@ before_show_menu() {
     show_menu
 }
 
+# latest_tag prints the newest published release tag, resolved the same
+# way install.sh resolves it.
+latest_tag() {
+    curl -Ls "https://api.github.com/repos/alireza0/s-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+}
+
+# run_installer runs install.sh taken from a release tag, never from the
+# floating main branch. install.sh verifies the archive it downloads
+# against that release's SHA256SUMS; fetching the installer itself from
+# main would skip the whole chain -- whatever lands on main, reviewed or
+# not, would run as root on every machine that picks Install or Update,
+# with no release in between. With no argument the latest tag is used;
+# an explicit tag installs that release. The script is staged in a temp
+# file and syntax-checked first, so a failed or truncated download is
+# never executed.
+run_installer() {
+    local tag="$1" installer rc
+    if [[ -z "$tag" ]]; then
+        tag=$(latest_tag)
+    fi
+    if [[ -z "$tag" ]]; then
+        LOGE "Failed to get the release version, Please check whether the machine can connect Github"
+        return 1
+    fi
+    installer=$(mktemp)
+    if ! curl -fLs -o "$installer" "https://raw.githubusercontent.com/alireza0/s-ui/${tag}/install.sh" || [[ ! -s "$installer" ]] || ! bash -n "$installer"; then
+        rm -f "$installer"
+        LOGE "Failed to download the installer for ${tag}, Please check whether the machine can connect Github"
+        return 1
+    fi
+    bash "$installer" "$tag"
+    rc=$?
+    rm -f "$installer"
+    return $rc
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh)
-    if [[ $? == 0 ]]; then
+    if run_installer; then
         if [[ $# == 0 ]]; then
             start
         else
@@ -102,15 +142,14 @@ update() {
         fi
         return 0
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh)
-    if [[ $? == 0 ]]; then
+    if run_installer; then
         LOGI "Update is complete, Panel has automatically restarted "
         exit 0
     fi
 }
 
 custom_version() {
-    echo "Enter the panel version (like 0.0.1):"
+    echo "Enter the panel version (like v1.6.6):"
     read panel_version
 
     if [ -z "$panel_version" ]; then
@@ -118,12 +157,8 @@ custom_version() {
     exit 1
     fi
 
-    download_link="https://raw.githubusercontent.com/alireza0/s-ui/main/install.sh"
-
-    install_command="bash <(curl -Ls $download_link) $panel_version"
-
     echo "Downloading and installing panel version $panel_version..."
-    eval $install_command
+    run_installer "$panel_version"
 }
 
 uninstall() {
@@ -167,10 +202,14 @@ reset_admin() {
 }
 
 set_admin() {
-    echo "It is not recommended to set admin's credentials to a complex text."
-    read -p "Please set up your username:" config_account
-    read -p "Please set up your password:" config_password
-    /usr/local/s-ui/sui admin -username ${config_account} -password ${config_password}
+    read -r -p "Please set up your username:" config_account
+    read -r -s -p "Please set up your password:" config_password
+    echo
+    if [[ -z "$config_account" || -z "$config_password" ]]; then
+        LOGE "Username and password can not be empty."
+    else
+        /usr/local/s-ui/sui admin -username "${config_account}" -password "${config_password}"
+    fi
     before_show_menu
 }
 
@@ -189,22 +228,32 @@ reset_setting() {
 
 set_setting() {
     echo -e "Enter the ${yellow}panel port${plain} (leave blank for existing/default value):"
-    read config_port
+    read -r config_port
     echo -e "Enter the ${yellow}panel path${plain} (leave blank for existing/default value):"
-    read config_path
+    read -r config_path
+    echo -e "Enter the ${yellow}panel domain${plain} (leave blank for existing/default value):"
+    read -r config_domain
+    echo -e "Enter the ${yellow}panel cert file path${plain} (leave blank for existing/default value):"
+    read -r config_certFile
+    echo -e "Enter the ${yellow}panel key file path${plain} (leave blank for existing/default value):"
+    read -r config_keyFile
 
     echo -e "Enter the ${yellow}subscription port${plain} (leave blank for existing/default value):"
-    read config_subPort
-    echo -e "Enter the ${yellow}subscription path${plain} (leave blank for existing/default value):" 
-    read config_subPath
+    read -r config_subPort
+    echo -e "Enter the ${yellow}subscription path${plain} (leave blank for existing/default value):"
+    read -r config_subPath
 
     echo -e "${yellow}Initializing, please wait...${plain}"
-    params=""
-    [ -z "$config_port" ] || params="$params -port $config_port"
-    [ -z "$config_path" ] || params="$params -path $config_path"
-    [ -z "$config_subPort" ] || params="$params -subPort $config_subPort"
-    [ -z "$config_subPath" ] || params="$params -subPath $config_subPath"
-    /usr/local/s-ui/sui setting ${params}
+    # An array, not a string: a path with spaces must stay one argument.
+    params=()
+    [ -z "$config_port" ] || params+=(-port "$config_port")
+    [ -z "$config_path" ] || params+=(-path "$config_path")
+    [ -z "$config_domain" ] || params+=(-domain "$config_domain")
+    [ -z "$config_certFile" ] || params+=(-certFile "$config_certFile")
+    [ -z "$config_keyFile" ] || params+=(-keyFile "$config_keyFile")
+    [ -z "$config_subPort" ] || params+=(-subPort "$config_subPort")
+    [ -z "$config_subPath" ] || params+=(-subPath "$config_subPath")
+    /usr/local/s-ui/sui setting "${params[@]}"
     before_show_menu
 }
 
@@ -231,12 +280,10 @@ start() {
         LOGI -e "${1} is running, No need to start again, If you need to restart, please select restart"
     else
         svc_start $1
-        sleep 2
-        check_status $1
-        if [[ $? == 0 ]]; then
+        if wait_status $1 0; then
             LOGI "${1} Started Successfully"
         else
-            LOGE "Failed to start ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
+            LOGE "Failed to start ${1} within 10 seconds, Please check the log information later"
         fi
     fi
 
@@ -252,12 +299,10 @@ stop() {
         LOGI "${1} stopped, No need to stop again!"
     else
         svc_stop $1
-        sleep 2
-        check_status
-        if [[ $? == 1 ]]; then
+        if wait_status $1 1; then
             LOGI "${1} stopped successfully"
         else
-            LOGE "Failed to stop ${1}, Probably because the stop time exceeds two seconds, Please check the log information later"
+            LOGE "Failed to stop ${1} within 10 seconds, Please check the log information later"
         fi
     fi
 
@@ -268,12 +313,10 @@ stop() {
 
 restart() {
     svc_restart $1
-    sleep 2
-    check_status $1
-    if [[ $? == 0 ]]; then
+    if wait_status $1 0; then
         LOGI "${1} Restarted successfully"
     else
-        LOGE "Failed to restart ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
+        LOGE "Failed to restart ${1} within 10 seconds, Please check the log information later"
     fi
     if [[ $# == 1 ]]; then
         before_show_menu
@@ -323,13 +366,26 @@ show_log() {
 update_shell() {
     # Certificate verification stays on: this file is about to be installed as
     # /usr/bin/s-ui and run as root.
-    wget -O /usr/bin/s-ui -N https://github.com/alireza0/s-ui/raw/main/s-ui.sh
-    if [[ $? != 0 ]]; then
+    # The file comes from the latest release tag, not the floating main
+    # branch, and it is staged in a temp file first: wget straight onto
+    # /usr/bin/s-ui leaves a truncated root script behind when a transfer
+    # dies halfway, and the rename is what makes the swap atomic.
+    local tag tmp
+    tag=$(latest_tag)
+    if [[ -z "$tag" ]]; then
+        echo ""
+        LOGE "Failed to get the release version, Please check whether the machine can connect Github"
+        before_show_menu
+        return 0
+    fi
+    tmp=$(mktemp /usr/bin/.s-ui.XXXXXX)
+    if ! wget -q -O "$tmp" "https://github.com/alireza0/s-ui/raw/${tag}/s-ui.sh" || ! bash -n "$tmp"; then
+        rm -f "$tmp"
         echo ""
         LOGE "Failed to download script, Please check whether the machine can connect Github"
         before_show_menu
     else
-        chmod +x /usr/bin/s-ui
+        chmod 755 "$tmp" && mv "$tmp" /usr/bin/s-ui
         LOGI "Upgrade script succeeded, Please rerun the script" && exit 0
     fi
 }
@@ -490,7 +546,7 @@ enable_bbr() {
     centos | almalinux | rocky | oracle)
         yum -y update && yum -y install ca-certificates
         ;;
-    fedora)
+    fedora | rhel)
         dnf -y update && dnf -y install ca-certificates
         ;;
     arch | manjaro | parch)
@@ -579,7 +635,7 @@ ssl_cert_issue() {
     centos | almalinux | rocky | oracle)
         yum -y update && yum -y install socat
         ;;
-    fedora)
+    fedora | rhel)
         dnf -y update && dnf -y install socat
         ;;
     arch | manjaro | parch)
