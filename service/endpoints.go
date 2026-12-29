@@ -71,14 +71,24 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		err = checkTagUnused(tx, model.Outbound{}, "outbound", endpoint.Tag)
+		if err != nil {
+			return err
+		}
 		var oldTag string
 		if act == "edit" {
-			err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).Find(&oldTag).Error
+			// An edit needs its row: tx.Save would insert a deleted endpoint again
+			err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).First(&oldTag).Error
 			if err != nil {
 				return err
 			}
 			if oldTag != endpoint.Tag {
 				err = checkRouteReferences(tx, "endpoint", oldTag)
+				if err != nil {
+					return err
+				}
+				// Rules match an endpoint that listens through their inbound selector.
+				err = checkRuleSelectors(tx, "endpoint", "inbound", oldTag, endpoint.Tag)
 				if err != nil {
 					return err
 				}
@@ -103,18 +113,33 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
+		held := false // see tagUse
+		if act == "edit" {
+			_, use, err := useOfEdited(tx, model.Endpoint{}, data)
+			if err != nil {
+				return err
+			}
+			held = use.held
+		}
+
 		if corePtr.IsRunning() {
 			configData, err := endpoint.MarshalJSON()
 			if err != nil {
 				return err
 			}
-			if act == "edit" {
+			if act == "edit" && !held {
 				err = corePtr.RemoveEndpoint(oldTag)
 				if err != nil && err != os.ErrInvalid {
 					return err
 				}
 			}
-			err = corePtr.AddEndpoint(configData)
+			if held {
+				// Built and closed again, nothing more: the core is
+				// restarted by ConfigService.Save once the edit is stored
+				err = corePtr.CheckEndpoint(configData)
+			} else {
+				err = corePtr.AddEndpoint(configData)
+			}
 			if err != nil {
 				return err
 			}

@@ -1,7 +1,12 @@
 package service
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,8 +23,17 @@ func lifecycleService(t *testing.T) *ConfigService {
 	}
 	prev := corePtr
 	corePtr = core.NewCore()
-	t.Cleanup(func() { corePtr = prev })
-	return &ConfigService{}
+	s := &ConfigService{}
+	t.Cleanup(func() {
+		// A save may have left a restart behind. It reads the database the next
+		// test replaces, and could bring the core up after this one stopped it.
+		mustFinish(t, "what a save left behind", detached.Wait)
+		if corePtr.IsRunning() {
+			_ = s.StopCore()
+		}
+		corePtr = prev
+	})
+	return s
 }
 
 // Fails rather than hanging the suite, which is what a locking mistake does.
@@ -129,6 +143,26 @@ func TestStartCoreSkipsWhenBusy(t *testing.T) {
 	}
 }
 
+// While the core starts there is no instance for a user update to go to, just
+// as when it is down, yet the start has loaded its users already. The update
+// must leave a note, which the start replays once its instance is published.
+func TestUserUpdateWithoutACoreIsNoted(t *testing.T) {
+	s := lifecycleService(t)
+	takeMissedUsers()
+
+	if err := s.InboundService.UpdateInboundsUsers(database.GetDB(), []uint{7, 3}); err != nil {
+		t.Fatalf("UpdateInboundsUsers: %v", err)
+	}
+	ids := takeMissedUsers()
+	slices.Sort(ids)
+	if !slices.Equal(ids, []uint{3, 7}) {
+		t.Errorf("noted inbounds = %v, want [3 7]", ids)
+	}
+	if ids := takeMissedUsers(); len(ids) != 0 {
+		t.Errorf("notes were not forgotten when taken: %v", ids)
+	}
+}
+
 // The cooldown stops the watchdog hammering a config that will not load. Only
 // the watchdog side is covered: the bypassCooldown paths go on to start a real
 // instance, which binds ports and trips sing-box's own route.NetworkManager
@@ -187,4 +221,118 @@ func setFailTime(t *testing.T, at time.Time) {
 		lastStartFailTime = time.Time{}
 		failMu.Unlock()
 	})
+}
+
+// hangingStart puts the core where a config save with a remote rule-set leaves
+// it when that rule-set's server takes the download request and then sends
+// nothing: a start under way, with the lifecycle lock held for it. The channel
+// delivers what the start returned, once it has.
+func hangingStart(t *testing.T) <-chan error {
+	t.Helper()
+	requested := make(chan struct{})
+	release := make(chan struct{})
+	var first sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first.Do(func() { close(requested) })
+		<-release
+	}))
+	t.Cleanup(func() {
+		close(release)
+		server.Close()
+		// After a failed test the start, and anything queued behind it, may
+		// still own the lock. Let them through before the core is swapped
+		// back.
+		lifecycleMu.Lock()
+		lifecycleMu.Unlock()
+	})
+	config := fmt.Sprintf(`{"log":{"level":"error"},
+		"route":{"rule_set":[{"type":"remote","tag":"ads","format":"source","url":%q}]}}`, server.URL)
+
+	result := make(chan error, 1)
+	lifecycleMu.Lock()
+	go func() {
+		defer lifecycleMu.Unlock()
+		result <- corePtr.Start([]byte(config))
+	}()
+	select {
+	case <-requested:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the core start did not ask for the rule-set")
+	}
+	return result
+}
+
+// StopCore runs when the panel shuts down or restarts, after its servers have
+// been closed. It used to queue for the lock behind a start stuck on a silent
+// rule-set server, and stayed there as long as that server kept quiet.
+func TestStopCoreEndsAnInFlightStart(t *testing.T) {
+	s := lifecycleService(t)
+	started := hangingStart(t)
+
+	mustFinish(t, "StopCore", func() {
+		if err := s.StopCore(); err != nil {
+			t.Errorf("StopCore: %v", err)
+		}
+	})
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Error("the start that StopCore cancelled reports success")
+		}
+	default:
+		t.Error("StopCore returned while the start was in flight")
+	}
+	if corePtr.IsRunning() {
+		t.Error("the core is running after StopCore")
+	}
+}
+
+// A start in flight was given an older config than the one a save has just
+// stored, and the server it is stuck on may be the one the save removed. The
+// restart cancels it and starts the core with the stored config.
+func TestConfigSaveEndsAnInFlightStart(t *testing.T) {
+	s := lifecycleService(t)
+	started := hangingStart(t)
+
+	mustFinish(t, "restartWithStored", func() {
+		if err := s.restartWithStored(); err != nil {
+			t.Errorf("restartWithStored while busy: %v", err)
+		}
+	})
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Error("the start that the save cancelled reports success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the save left the start in flight waiting")
+	}
+	t.Cleanup(func() { _ = s.StopCore() })
+	if !corePtr.IsRunning() {
+		t.Error("the core was not started with the stored config")
+	}
+}
+
+// Maintenance is switched on to take the core out of service, so it does not
+// wait for a start that may never end either.
+func TestMaintenanceEndsAnInFlightStart(t *testing.T) {
+	s := lifecycleService(t)
+	started := hangingStart(t)
+
+	mustFinish(t, "SetMaintenance", func() {
+		if err := s.SetMaintenance(true); err != nil {
+			t.Errorf("SetMaintenance: %v", err)
+		}
+	})
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Error("the start that maintenance cancelled reports success")
+		}
+	default:
+		t.Error("SetMaintenance returned while the start was in flight")
+	}
+	if corePtr.IsRunning() {
+		t.Error("the core is running in maintenance")
+	}
 }

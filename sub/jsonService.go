@@ -65,6 +65,8 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 	}
 
 	extOutbounds, extTags := j.LinkService.GetExternalOutbounds(&client.Links)
+	// addDefaultOutbounds prepends "proxy", "auto" and "direct" further down.
+	renameTakenTags(extOutbounds, extTags, append([]string{"proxy", "auto", "direct"}, *outTags...))
 	*outbounds = append(*outbounds, extOutbounds...)
 	*outTags = append(*outTags, extTags...)
 
@@ -78,7 +80,7 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 	jsonConfig["outbounds"] = outbounds
 
 	// Add other objects from settings
-	j.addOthers(&jsonConfig)
+	j.addOthers(&jsonConfig, outboundTagSet(*outbounds))
 
 	result, _ := json.MarshalIndent(jsonConfig, "", "  ")
 	resultStr := string(result)
@@ -101,6 +103,22 @@ func uniqueOutboundTag(tag string, taken map[string]bool) string {
 		if !taken[candidate] {
 			return candidate
 		}
+	}
+}
+
+// renameTakenTags gives a numbered suffix to every external outbound whose tag
+// the profile already uses (taken) or an earlier external outbound carries.
+// The external subscription's provider picks those names, and one duplicate
+// is enough for the client to reject the profile, the panel's nodes with it.
+func renameTakenTags(outbounds []map[string]interface{}, tags []string, taken []string) {
+	used := make(map[string]bool, len(taken)+len(tags))
+	for _, tag := range taken {
+		used[tag] = true
+	}
+	for i, tag := range tags {
+		tags[i] = uniqueOutboundTag(tag, used)
+		used[tags[i]] = true
+		outbounds[i]["tag"] = tags[i]
 	}
 }
 
@@ -255,6 +273,14 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 					for key, value := range addrTls {
 						outTls[key] = value
 					}
+					// An address that pins a certificate of its own must not
+					// keep the inbound's: Clash would take its fingerprint from
+					// that one and refuse the address's server.
+					if _, ownPin := addrTls["certificate_public_key_sha256"]; ownPin {
+						if _, ownCert := addrTls["certificate"]; !ownCert {
+							delete(outTls, "certificate")
+						}
+					}
 					newOut["tls"] = outTls
 				}
 				applyDefaultHost(newOut)
@@ -303,7 +329,36 @@ func (j *JsonService) addDefaultOutbounds(outbounds *[]map[string]interface{}, o
 	*outbounds = append(outbound, *outbounds...)
 }
 
-func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
+// outboundTagSet collects the tags of the outbounds built for a client.
+func outboundTagSet(outbounds []map[string]interface{}) map[string]bool {
+	tags := make(map[string]bool, len(outbounds))
+	for _, outbound := range outbounds {
+		if tag, ok := outbound["tag"].(string); ok {
+			tags[tag] = true
+		}
+	}
+	return tags
+}
+
+// rulesWithKnownOutbound drops the template rules that route to an outbound
+// this client does not have, so that traffic falls through to the rules after
+// them and to final. One template serves every client, a client with access
+// to fewer inbounds lacks some of the outbounds it names, and sing-box refuses
+// the whole config over a single unknown one.
+func rulesWithKnownOutbound(rules []interface{}, tags map[string]bool) []interface{} {
+	kept := make([]interface{}, 0, len(rules))
+	for _, item := range rules {
+		if rule, ok := item.(map[string]interface{}); ok {
+			if outbound, ok := rule["outbound"].(string); ok && !tags[outbound] {
+				continue
+			}
+		}
+		kept = append(kept, item)
+	}
+	return kept
+}
+
+func (j *JsonService) addOthers(jsonConfig *map[string]interface{}, outboundTags map[string]bool) error {
 	// Default routing rules, used only when the template doesn't define its own.
 	// When the template provides `rules`, they are used verbatim so the user has
 	// full control over ordering (e.g. rules before sniff) and which rules exist.
@@ -358,7 +413,7 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 	}
 	j.addHTTPClients(jsonConfig, route, othersJson)
 	if settingRules, ok := othersJson["rules"].([]interface{}); ok {
-		route["rules"] = settingRules
+		route["rules"] = rulesWithKnownOutbound(settingRules, outboundTags)
 	}
 	if defaultDomainResolver, ok := othersJson["default_domain_resolver"].(string); ok && defaultDomainResolver != "" {
 		route["default_domain_resolver"] = defaultDomainResolver
@@ -372,7 +427,8 @@ func (j *JsonService) addOthers(jsonConfig *map[string]interface{}) error {
 	if v, ok := othersJson["override_android_vpn"]; ok {
 		route["override_android_vpn"] = v
 	}
-	if final, ok := othersJson["final"].(string); ok && final != "" {
+	// An unknown final keeps the default, "proxy".
+	if final, ok := othersJson["final"].(string); ok && final != "" && outboundTags[final] {
 		route["final"] = final
 	}
 	(*jsonConfig)["route"] = route

@@ -31,26 +31,19 @@ var CronParser = cron.NewParser(
 	cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor,
 )
 
+// defaultConfig is the sing-box base config a new installation is stored
+// with. Its route rules, DNS servers and DNS rules are kept in tables of their
+// own; a new installation gets the ones in defaultRouteRules and
+// defaultDnsServers (see routing.go), which this config is written to go with.
 var defaultConfig = `{
   "log": {
     "level": "info"
   },
   "dns": {
-    "servers": [],
-    "rules": []
+    "final": "public"
   },
   "route": {
-    "rules": [
-		  {
-        "action": "sniff"
-      },
-      {
-        "protocol": [
-          "dns"
-        ],
-        "action": "hijack-dns"
-      }
-    ]
+    "default_domain_resolver": "local"
   },
   "experimental": {}
 }`
@@ -107,6 +100,8 @@ var defaultValueMap = map[string]string{
 	"nodesEnabled":       "false",
 	"globalReset":        "",
 	"globalResetLast":    "0",
+	"changesLog":         "true",
+	"changesAge":         "0",
 	"config":             defaultConfig,
 	"version":            config.GetVersion(),
 }
@@ -129,7 +124,11 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 
 	for key, defaultValue := range defaultValueMap {
 		if _, exists := allSetting[key]; !exists {
-			err = s.saveSetting(key, defaultValue)
+			if key == "config" {
+				err = s.ensureConfig()
+			} else {
+				err = s.saveSetting(key, defaultValue)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -154,6 +153,23 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 	}
 
 	return &allSetting, nil
+}
+
+// ensureConfig stores the default base config when none is stored: on a new
+// installation and after the settings were reset. It names the default DNS
+// servers, so the routing tables go back to the defaults with it, in the same
+// transaction: of two callers at once only one finds it missing.
+func (s *SettingService) ensureConfig() error {
+	return database.GetDB().Transaction(func(tx *gorm.DB) error {
+		_, stored, err := storedConfigRow(tx)
+		if err != nil || stored {
+			return err
+		}
+		if err = resetRouting(tx); err != nil {
+			return err
+		}
+		return tx.Create(&model.Setting{Key: "config", Value: defaultValueMap["config"]}).Error
+	})
 }
 
 func (s *SettingService) ResetSettings() error {
@@ -631,6 +647,17 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 				if err = tx.Model(model.Setting{}).Where("key = ?", "globalResetLast").Update("value", "0").Error; err != nil {
 					return err
 				}
+			}
+		}
+
+		if key == "changesLog" {
+			if _, err = strconv.ParseBool(obj); err != nil {
+				return common.NewError("invalid changesLog <", obj, ">: must be true or false")
+			}
+		}
+		if key == "changesAge" {
+			if days, convErr := strconv.Atoi(obj); convErr != nil || days < 0 {
+				return common.NewError("invalid changesAge <", obj, ">: must be a whole number of days, 0 to keep every entry")
 			}
 		}
 

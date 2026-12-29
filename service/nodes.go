@@ -805,7 +805,7 @@ func (s *NodeService) recordNodeUsage(mappings []model.NodeClient, remoteByID, l
 		}
 	}
 	if usageChanged {
-		LastUpdate = time.Now().Unix()
+		MarkUpdated()
 	}
 	return nil
 }

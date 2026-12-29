@@ -18,11 +18,11 @@ import (
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/experimental"
 	"github.com/sagernet/sing-box/experimental/cachefile"
 	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/experimental/deprecated"
+	"github.com/sagernet/sing-box/experimental/v2rayapi"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
@@ -48,16 +48,19 @@ type Box struct {
 	outbound            *manager.OutboundManager
 	service             *manager.ServiceManager
 	certificateProvider *boxCertificate.Manager
-	dnsTransport        *dns.TransportManager
-	dnsRouter           *dns.Router
 	connection          *route.ConnectionManager
-	router              *route.Router
-	referenceManager    *route.ReferenceManager
-	httpClientService   adapter.LifecycleService
-	internalService     []adapter.LifecycleService
-	sessionTracker      *SessionTracker
-	ntpService          *ntp.Service
-	scope               *adapter.Scope
+	// The DNS transports, the DNS router, the router and the reference
+	// manager, which a reload replaces as a set (see routing.go). The rest
+	// of the box is given router and the other proxies, never the parts.
+	routing           *routingHolder
+	parts             map[string]*routingPart
+	router            adapter.Router
+	inboundRouter     adapter.Router
+	httpClientService adapter.LifecycleService
+	internalService   []adapter.LifecycleService
+	sessionTracker    *SessionTracker
+	ntpService        *ntp.Service
+	scope             *adapter.Scope
 }
 
 type Options struct {
@@ -104,6 +107,21 @@ func Context(
 		ctx = service.ContextWith[adapter.CertificateProviderRegistry](ctx, certificateProviderRegistry)
 	}
 	return ctx
+}
+
+// releaseEndpoints closes endpoints that were made and never started. A
+// userspace network stack runs from the moment its endpoint is made, and the
+// endpoint only registers the close of it in the first stage of its start,
+// which does nothing else.
+func releaseEndpoints(ctx context.Context, endpoints *manager.EndpointManager, logger log.ContextLogger) {
+	for _, endpoint := range endpoints.Endpoints() {
+		switch endpoint.Type() {
+		case C.TypeWireGuard, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeOpenVPNServer:
+			scope := adapter.NewScope(ctx, logger)
+			_ = endpoint.Start(adapter.StartStateInitialize, scope)
+			_ = scope.Close()
+		}
+	}
 }
 
 func NewBox(options Options) (*Box, error) {
@@ -206,19 +224,31 @@ func NewBox(options Options) (*Box, error) {
 	endpointManager := manager.NewEndpointManager(logFactory.NewLogger("endpoint"), endpointRegistry)
 	inboundManager := manager.NewInboundManager(logFactory.NewLogger("inbound"), inboundRegistry, endpointManager)
 	outboundManager := manager.NewOutboundManager(logFactory.NewLogger("outbound"), outboundRegistry, endpointManager, routeOptions.Final)
-	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
+	routing := &routingHolder{
+		builder: routingBuilder{
+			ctx:        ctx,
+			logFactory: logFactory,
+			registry:   dnsTransportRegistry,
+			outbound:   outboundManager,
+		},
+		logger: logFactory.Logger(),
+	}
+	router := &routerProxy{routing}
+	dnsRouter := &dnsRouterProxy{routing}
+	built := false
+	defer func() {
+		if !built {
+			releaseEndpoints(ctx, endpointManager, logFactory.Logger())
+		}
+	}()
 	serviceManager := manager.NewServiceManager(logFactory.NewLogger("service"), serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
 	service.MustRegister[adapter.InboundManager](ctx, inboundManager)
 	service.MustRegister[adapter.OutboundManager](ctx, outboundManager)
-	service.MustRegister[adapter.DNSTransportManager](ctx, dnsTransportManager)
+	service.MustRegister[adapter.DNSTransportManager](ctx, &dnsTransportProxy{routing})
 	service.MustRegister[adapter.ServiceManager](ctx, serviceManager)
 	service.MustRegister[adapter.CertificateProviderManager](ctx, certificateProviderManager)
-	dnsRouter, err := dns.NewRouter(ctx, logFactory, dnsOptions)
-	if err != nil {
-		return nil, E.Cause(err, "initialize DNS router")
-	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
@@ -227,17 +257,18 @@ func NewBox(options Options) (*Box, error) {
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
 	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
-	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	// Registered wrapped: the panel has to tell a connection the core dialed from one of its reverse proxy, see dialed.go.
+	service.MustRegister[adapter.ConnectionManager](ctx, &dialRecorder{connectionManager})
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
 	httpClientService := adapter.LifecycleService(httpClientManager)
-	router := route.NewRouter(ctx, logFactory, routeOptions, dnsOptions)
 	service.MustRegister[adapter.Router](ctx, router)
-	err = router.Initialize(routeOptions.Rules, routeOptions.RuleSet)
+	firstRouting, err := routing.builder.build(options.Options, nil)
 	if err != nil {
-		return nil, E.Cause(err, "initialize router")
+		return nil, err
 	}
+	routing.active.Store(firstRouting)
 	if needClashAPI || needAPIService || options.PlatformLogWriter != nil {
 		trafficManager := trafficcontrol.NewManager()
 		service.MustRegisterPtr(ctx, trafficManager)
@@ -247,35 +278,16 @@ func NewBox(options Options) (*Box, error) {
 		if experimentalOptions.ClashAPI != nil {
 			clashDefaultMode = experimentalOptions.ClashAPI.DefaultMode
 		}
-		clashMode := clashmode.NewManager(ctx, logFactory.NewLogger("clash-mode"), clashDefaultMode, clashmode.CalculateModeList(options.Options))
+		clashMode := clashmode.NewManager(ctx, logFactory.NewLogger("clash-mode"), clashDefaultMode, firstRouting.clashModes)
+		routing.hasClashMode, routing.clashModes = true, firstRouting.clashModes
 		service.MustRegisterPtr(ctx, clashMode)
 		internalServices = append(internalServices, clashMode)
 	}
-	referenceManager := route.NewReferenceManager(ctx, logFactory.NewLogger("reference"), options.Options)
-	internalServices = append(internalServices, referenceManager)
 	ntpOptions := common.PtrValueOrDefault(options.NTP)
 	var timeService *tls.TimeServiceWrapper
 	if ntpOptions.Enabled {
 		timeService = new(tls.TimeServiceWrapper)
 		service.MustRegister[ntp.TimeService](ctx, timeService)
-	}
-	for i, transportOptions := range dnsOptions.Servers {
-		var tag string
-		if transportOptions.Tag != "" {
-			tag = transportOptions.Tag
-		} else {
-			tag = F.ToString(i)
-		}
-		err = dnsTransportManager.Create(
-			ctx,
-			logFactory.NewLogger(F.ToString("dns/", transportOptions.Type, "[", tag, "]")),
-			tag,
-			transportOptions.Type,
-			transportOptions.Options,
-		)
-		if err != nil {
-			return nil, E.Cause(err, "initialize DNS server[", i, "]")
-		}
 	}
 	for i, endpointOptions := range options.Endpoints {
 		var tag string
@@ -303,6 +315,10 @@ func NewBox(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize endpoint[", i, "]")
 		}
 	}
+	// The inbounds get the router through the session tracker: a user's
+	// connection is then counted and closable, however the router ends it.
+	sessionTracker := NewSessionTracker()
+	inboundRouter := &sessionRouter{Router: router, tracker: sessionTracker}
 	for i, inboundOptions := range options.Inbounds {
 		var tag string
 		if inboundOptions.Tag != "" {
@@ -312,7 +328,7 @@ func NewBox(options Options) (*Box, error) {
 		}
 		err = inboundManager.Create(
 			ctx,
-			router,
+			inboundRouter,
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,
 			inboundOptions.Type,
@@ -320,6 +336,9 @@ func NewBox(options Options) (*Box, error) {
 		)
 		if err != nil {
 			return nil, E.Cause(err, "initialize inbound[", i, "]")
+		}
+		if names, listed := inboundUserNames(inboundOptions.Options); listed {
+			sessionTracker.setInboundUsers(tag, names, true)
 		}
 	}
 	for i, serviceOptions := range options.Services {
@@ -413,8 +432,10 @@ func NewBox(options Options) (*Box, error) {
 		if err != nil {
 			return nil, E.Cause(err, "create v2ray-server")
 		}
-		if v2rayServer.StatsService() != nil {
-			router.AppendTracker(v2rayServer.StatsService())
+		// The getter hands back an interface value. When stats are disabled it wraps
+		// a nil *StatsService, and such a value is never equal to nil.
+		if statsService, _ := v2rayServer.StatsService().(*v2rayapi.StatsService); statsService != nil {
+			router.AppendTracker(statsService)
 			internalServices = append(internalServices, v2rayServer)
 			service.MustRegister[adapter.V2RayServer](ctx, v2rayServer)
 		}
@@ -453,41 +474,25 @@ func NewBox(options Options) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = dnsTransportManager.Initialize(func() (adapter.DNSTransport, error) {
-		return dnsTransportRegistry.CreateDNSTransport(
-			ctx,
-			logFactory.NewLogger("dns/local"),
-			"local",
-			C.DNSTypeLocal,
-			&option.LocalDNSServerOptions{},
-		)
-	})
+	err = routing.builder.finish(firstRouting, options.Options)
 	if err != nil {
 		return nil, err
 	}
-	err = dnsRouter.Initialize(dnsOptions.Rules)
-	if err != nil {
-		return nil, E.Cause(err, "initialize dns router")
-	}
-	err = router.ValidateRuleActions()
-	if err != nil {
-		return nil, E.Cause(err, "initialize router")
-	}
-	sessionTracker := NewSessionTracker()
 	router.AppendTracker(sessionTracker)
 
+	built = true
 	return &Box{
 		network:             networkManager,
 		endpoint:            endpointManager,
 		inbound:             inboundManager,
 		outbound:            outboundManager,
-		dnsTransport:        dnsTransportManager,
 		service:             serviceManager,
 		certificateProvider: certificateProviderManager,
-		dnsRouter:           dnsRouter,
 		connection:          connectionManager,
+		routing:             routing,
+		parts:               routing.parts(),
 		router:              router,
-		referenceManager:    referenceManager,
+		inboundRouter:       inboundRouter,
 		httpClientService:   httpClientService,
 		createdAt:           createdAt,
 		debugOptions:        debugOptions,
@@ -512,11 +517,13 @@ func (s *Box) PreStart() error {
 
 func (s *Box) Start() error {
 	err := s.start()
+	if err == nil {
+		err = s.finishStart()
+	}
 	if err != nil {
 		s.Close()
 		return err
 	}
-	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
 }
 
@@ -569,10 +576,10 @@ func (s *Box) preStart() error {
 	err = s.startComponents(adapter.StartStateInitialize,
 		boxComponent{s.httpClientService.Name(), s.httpClientService},
 		boxComponent{"network", s.network},
-		boxComponent{"dns-transport", s.dnsTransport},
-		boxComponent{"dns-router", s.dnsRouter},
+		boxComponent{partDNSTransport, s.parts[partDNSTransport]},
+		boxComponent{partDNSRouter, s.parts[partDNSRouter]},
 		boxComponent{"connection", s.connection},
-		boxComponent{"router", s.router},
+		boxComponent{partRouter, s.parts[partRouter]},
 		boxComponent{"outbound", s.outbound},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
@@ -584,12 +591,13 @@ func (s *Box) preStart() error {
 	}
 	err = s.startComponents(adapter.StartStateStart,
 		boxComponent{"outbound", s.outbound},
-		boxComponent{"dns-transport", s.dnsTransport},
+		boxComponent{partDNSTransport, s.parts[partDNSTransport]},
 		boxComponent{"network", s.network},
 		boxComponent{"connection", s.connection},
 		boxComponent{s.httpClientService.Name(), s.httpClientService},
-		boxComponent{"router", s.router},
-		boxComponent{"dns-router", s.dnsRouter},
+		boxComponent{partHTTP, s.parts[partHTTP]},
+		boxComponent{partRouter, s.parts[partRouter]},
+		boxComponent{partDNSRouter, s.parts[partDNSRouter]},
 	)
 	if err != nil {
 		return err
@@ -627,10 +635,10 @@ func (s *Box) start() error {
 	err = s.startComponents(adapter.StartStatePostStart,
 		boxComponent{"outbound", s.outbound},
 		boxComponent{"network", s.network},
-		boxComponent{"dns-transport", s.dnsTransport},
-		boxComponent{"dns-router", s.dnsRouter},
+		boxComponent{partDNSTransport, s.parts[partDNSTransport]},
+		boxComponent{partDNSRouter, s.parts[partDNSRouter]},
 		boxComponent{"connection", s.connection},
-		boxComponent{"router", s.router},
+		boxComponent{partRouter, s.parts[partRouter]},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
 		boxComponent{"inbound", s.inbound},
@@ -645,10 +653,10 @@ func (s *Box) start() error {
 	}
 	err = s.startComponents(adapter.StartStateStarted,
 		boxComponent{"network", s.network},
-		boxComponent{"dns-transport", s.dnsTransport},
-		boxComponent{"dns-router", s.dnsRouter},
+		boxComponent{partDNSTransport, s.parts[partDNSTransport]},
+		boxComponent{partDNSRouter, s.parts[partDNSRouter]},
 		boxComponent{"connection", s.connection},
-		boxComponent{"router", s.router},
+		boxComponent{partRouter, s.parts[partRouter]},
 		boxComponent{"outbound", s.outbound},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
@@ -658,15 +666,33 @@ func (s *Box) start() error {
 	if err != nil {
 		return err
 	}
-	err = s.startInternalServices(adapter.StartStateStarted)
+	return nil
+}
+
+// finishStart is the final stage of a start, kept out of start because it may
+// block on a remote host: this is where the Clash API fetches its external UI,
+// without any timeout, and the inbounds have been serving clients ever since
+// StartStateStart. All component managers are fully started at this point, so
+// Core publishes the box after start and before finishStart.
+func (s *Box) finishStart() error {
+	err := s.startInternalServices(adapter.StartStateStarted)
 	if err != nil {
 		return err
 	}
+	err = s.startComponents(adapter.StartStateStarted, boxComponent{partReference, s.parts[partReference]})
+	if err != nil {
+		return err
+	}
+	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
 }
 
 func (s *Box) Close() error {
-	return s.scope.Close()
+	err := s.scope.Close()
+	// Inbounds removed while the core ran are no longer in the scope, but
+	// may still serve connections they had accepted.
+	s.sessionTracker.closeRetired()
+	return err
 }
 
 func (s *Box) Network() adapter.NetworkManager {
@@ -694,7 +720,15 @@ func (s *Box) CreatedAt() time.Time {
 }
 
 func (s *Box) CloseIdleConnections() {
-	s.referenceManager.CloseIdleConnections()
+	s.routing.current().reference.CloseIdleConnections()
+}
+
+// PrepareRouting starts route rules, rule-sets and a DNS section built from
+// options beside the ones in use, for Apply to switch to without a restart.
+// Everything else in options is ignored: the caller makes sure nothing else
+// changed.
+func (s *Box) PrepareRouting(options option.Options) (*PreparedRouting, error) {
+	return s.routing.prepare(options)
 }
 
 func (s *Box) LogFactory() log.Factory {

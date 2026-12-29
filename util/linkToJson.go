@@ -1,12 +1,15 @@
 package util
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -136,7 +139,17 @@ func vmess(data string, i int) (*map[string]interface{}, string, error) {
 		tls["enabled"] = true
 		tls_sni, _ := dataJson["sni"].(string)
 		tls_alpn, _ := dataJson["alpn"].(string)
-		_, tls_insecure := dataJson["allowInsecure"]
+		// Read the value, not the presence of the key: false, 0 and "" keep verification on
+		tls_insecure := false
+		switch allow_insecure := dataJson["allowInsecure"].(type) {
+		case bool:
+			tls_insecure = allow_insecure
+		case float64:
+			tls_insecure = allow_insecure == 1
+		case string:
+			tls_insecure = allow_insecure == "1" || allow_insecure == "true"
+		}
+		tls_pin, _ := dataJson["pcs"].(string)
 		tls_fp, _ := dataJson["fp"].(string)
 		if len(tls_sni) > 0 {
 			tls["server_name"] = tls_sni
@@ -144,7 +157,8 @@ func vmess(data string, i int) (*map[string]interface{}, string, error) {
 		if len(tls_alpn) > 0 {
 			tls["alpn"] = strings.Split(tls_alpn, ",")
 		}
-		if tls_insecure {
+		// Same rule as getTls: a pinned link must not end up trusting anyone
+		if tls_insecure && len(tls_pin) == 0 {
 			tls["insecure"] = true
 		}
 		if len(tls_fp) > 0 {
@@ -208,7 +222,11 @@ func vless(u *url.URL, i int) (*map[string]interface{}, string, error) {
 
 func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
+	// Unlike vless, trojan is defined over TLS: a link that names no security means TLS.
 	security := query.Get("security")
+	if len(security) == 0 {
+		security = "tls"
+	}
 	host, portStr, _ := net.SplitHostPort(u.Host)
 	port := 80
 	if len(portStr) > 0 {
@@ -484,17 +502,34 @@ func ss(u *url.URL, i int) (*map[string]interface{}, string, error) {
 			pl_arr = append(pl_arr, "host="+host_header)
 		}
 		ss["plugin"] = "v2ray-plugin"
-		ss["plugin_opts"] = strings.Join(pl_arr, ";")
+		// host is appended verbatim, so a ";" inside it begins a further option
+		ss["plugin_opts"] = withoutPluginCert(strings.Join(pl_arr, ";"))
 	}
 	plugin := query.Get("plugin")
 	if len(plugin) > 0 {
 		pl_arr := strings.Split(plugin, ";")
 		if len(pl_arr) > 0 {
 			ss["plugin"] = pl_arr[0]
-			ss["plugin_opts"] = strings.Join(pl_arr[1:], ";")
+			ss["plugin_opts"] = withoutPluginCert(strings.Join(pl_arr[1:], ";"))
 		}
 	}
 	return &ss, tag, nil
+}
+
+// withoutPluginCert strips the cert option from the plugin_opts of a
+// shadowsocks node. sing-box's v2ray-plugin takes it as the path of a
+// certificate file and reads that file whole, with no size limit, while the
+// outbound is created -- on the machine that loads the node, which is the
+// panel when the node is imported as an outbound. The author of a link or a
+// list has no business picking a file there: "cert=/dev/zero" made the panel
+// run out of memory. A certificate can still travel inline, as certRaw.
+func withoutPluginCert(pluginOpts string) string {
+	options := slices.DeleteFunc(strings.Split(pluginOpts, ";"), func(option string) bool {
+		// backslashes in a key are dropped by sing-box: "c\ert" reads as cert too
+		key, _, _ := strings.Cut(strings.ReplaceAll(option, `\`, ""), "=")
+		return key == "cert"
+	})
+	return strings.Join(options, ";")
 }
 
 func splitMethod(userInfo string) (string, string) {
@@ -627,7 +662,8 @@ func getTransport(tp_type string, q *url.Values) map[string]interface{} {
 	return transport
 }
 
-// GetOutboundForClash preserves VLESS encryption and XHTTP for Clash YAML exports.
+// GetOutboundForClash preserves VLESS encryption and XHTTP for Clash YAML exports,
+// as well as the certificate pin of a link of any protocol.
 // Regular external links for Happ and sing-box JSON exports stay unchanged.
 func GetOutboundForClash(uri string, i int) (*map[string]interface{}, string, error) {
 	outbound, tag, err := GetOutbound(uri, i)
@@ -635,10 +671,20 @@ func GetOutboundForClash(uri string, i int) (*map[string]interface{}, string, er
 		return outbound, tag, err
 	}
 	u, parseErr := url.Parse(uri)
-	if parseErr != nil || u.Scheme != "vless" {
+	if parseErr != nil {
 		return outbound, tag, err
 	}
 	q := u.Query()
+	// Unlike sing-box, Mihomo can check the certificate hash a link names.
+	// clashService turns this key into the proxy's fingerprint.
+	if tls, ok := (*outbound)["tls"].(map[string]interface{}); ok && boolOr(tls["enabled"]) && tls["reality"] == nil {
+		if pin := certPinHex(linkCertPin(&q)); pin != "" {
+			tls["pinSHA256"] = pin
+		}
+	}
+	if u.Scheme != "vless" {
+		return outbound, tag, err
+	}
 	if encryption := q.Get("encryption"); encryption != "" {
 		(*outbound)["encryption"] = encryption
 	}
@@ -693,7 +739,12 @@ func getTls(security string, q *url.Values) map[string]interface{} {
 	if len(tls_alpn) > 0 {
 		tls["alpn"] = strings.Split(tls_alpn, ",")
 	}
-	if tls_insecure == "1" || tls_insecure == "true" || tls_allow_insecure == "1" || tls_allow_insecure == "true" {
+	// A link that gives both insecure and a pin asks for "no CA, but this
+	// certificate and no other". The pin hashes the whole certificate while
+	// sing-box can pin a public key only, so the pin cannot be passed on:
+	// such a link keeps the CA check instead of trusting every certificate.
+	pinned := linkCertPin(q) != ""
+	if !pinned && (tls_insecure == "1" || tls_insecure == "true" || tls_allow_insecure == "1" || tls_allow_insecure == "true") {
 		tls["insecure"] = true
 	}
 	if len(tls_fp) > 0 {
@@ -709,6 +760,26 @@ func getTls(security string, q *url.Values) map[string]interface{} {
 		tls["disable_sni"] = true
 	}
 	return tls
+}
+
+// linkCertPin returns the certificate pin a link carries, whichever name it
+// has there: getTlsParams writes pinSHA256 (Hysteria) or pcs (Xray).
+func linkCertPin(q *url.Values) string {
+	if pin := q.Get("pinSHA256"); pin != "" {
+		return pin
+	}
+	return q.Get("pcs")
+}
+
+// certPinHex returns pin in the form CertSha256Hex produces, or "" when it is
+// not the SHA256 of a single certificate. Hysteria accepts it in upper case
+// and with separators too, the way openssl prints a fingerprint.
+func certPinHex(pin string) string {
+	pin = strings.ToLower(strings.NewReplacer(":", "", "-", "").Replace(strings.TrimSpace(pin)))
+	if sum, err := hex.DecodeString(pin); err != nil || len(sum) != sha256.Size {
+		return ""
+	}
+	return pin
 }
 
 // echFromLink reads a link's ech value: the base64 ECHConfigList, which

@@ -11,8 +11,6 @@ import (
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
-
-	"github.com/gin-gonic/gin"
 )
 
 // The tests in this file pin the subscription side of the anti-probing
@@ -39,7 +37,7 @@ func antiProbingDB(t *testing.T) {
 
 // antiProbingSubEngine builds the subscription server's real router, the
 // same engine sub.Server.Start serves.
-func antiProbingSubEngine(t *testing.T) (*gin.Engine, string) {
+func antiProbingSubEngine(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	engine, err := NewServer().initRouter()
 	if err != nil {
@@ -157,5 +155,95 @@ func TestAntiProbingSubInvalidNameGeneric400(t *testing.T) {
 	status, _, _ := antiProbingGet(t, srv.URL+subPath+"regression-real")
 	if status != http.StatusOK {
 		t.Errorf("GET enabled client: status %d, want 200", status)
+	}
+}
+
+// Custom subscription headers are the operator's own and tend to hold URLs
+// under the subscription domain (Profile-Web-Page-Url, Support-Url, ...).
+// Only a served subscription may carry them. If the 403 of the domain
+// check, the 404 of an unknown path or the 400 of an unknown client sent
+// them too, a scanner that knows nothing but the address would read from
+// the refusal the domain it was refused for not naming.
+func TestAntiProbingCustomHeadersOnlyOnSubscriptions(t *testing.T) {
+	antiProbingDB(t)
+	antiProbingSeedClients(t)
+
+	const domain = "sub.hidden.example"
+	for key, value := range map[string]string{
+		"subDomain":        domain,
+		"subCustomHeaders": "Profile-Web-Page-Url: https://" + domain + "/account\nProfile-Title: custom",
+	} {
+		if err := database.GetDB().Create(&model.Setting{Key: key, Value: value}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	engine, subPath := antiProbingSubEngine(t)
+	do := func(method, path, host string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = host
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		return resp
+	}
+
+	for _, refused := range []struct {
+		method, path, host string
+		status             int
+	}{
+		{http.MethodGet, "/", "203.0.113.5:2096", http.StatusForbidden},
+		{http.MethodGet, subPath + "regression-real", "203.0.113.5:2096", http.StatusForbidden},
+		{http.MethodGet, "/", domain, http.StatusNotFound},
+		{http.MethodGet, subPath + "no-such-client", domain, http.StatusBadRequest},
+		{http.MethodGet, subPath + "regression-off", domain, http.StatusBadRequest},
+		{http.MethodHead, subPath + "no-such-client", domain, http.StatusBadRequest},
+	} {
+		resp := do(refused.method, refused.path, refused.host)
+		if resp.Code != refused.status {
+			t.Errorf("%s %s (Host %s): status %d, want %d", refused.method, refused.path, refused.host, resp.Code, refused.status)
+		}
+		if values, ok := resp.Header()["Profile-Web-Page-Url"]; ok {
+			t.Errorf("%s %s (Host %s): custom header on a %d (%v), want none", refused.method, refused.path, refused.host, resp.Code, values)
+		}
+	}
+
+	// Control: a subscription that is served has them, for GET as for HEAD,
+	// and where a custom header shares its name with a built-in one the
+	// built-in one is still what goes out.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		resp := do(method, subPath+"regression-real", domain)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("%s subscription: status %d, want 200", method, resp.Code)
+		}
+		if got, want := resp.Header().Get("Profile-Web-Page-Url"), "https://"+domain+"/account"; got != want {
+			t.Errorf("%s subscription: Profile-Web-Page-Url %q, want %q", method, got, want)
+		}
+		if got := resp.Header().Get("Profile-Title"); got == "custom" {
+			t.Errorf("%s subscription: custom Profile-Title replaced the built-in one", method)
+		}
+	}
+}
+
+// Once a subscription domain is set, a request for any other host must get
+// the same 403 on every path. gin sends its trailing-slash redirect without
+// running any middleware, so "<subPath>x/" used to answer 301 while every
+// other path answered 403, and a scanner that did not know the domain could
+// still tell that it had guessed the subscription path.
+func TestAntiProbingSubDomainTrailingSlash(t *testing.T) {
+	antiProbingDB(t)
+	domain := model.Setting{Key: "subDomain", Value: "sub.example"}
+	if err := database.GetDB().Create(&domain).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	engine, subPath := antiProbingSubEngine(t)
+	for _, path := range []string{subPath + "x", subPath + "x/", "/nope/x/"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "203.0.113.7"
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("GET %s for another host: status %d, want 403", path, w.Code)
+		}
 	}
 }

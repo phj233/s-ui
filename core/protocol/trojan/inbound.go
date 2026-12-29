@@ -46,6 +46,8 @@ type Inbound struct {
 	fallbackAddrTLSNextProto map[string]M.Socksaddr
 	transport                adapter.V2RayServerTransport
 	references               []string
+	// accepted ends, with the inbound, the connections it is still serving.
+	accepted usersession.Accepted
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
@@ -122,13 +124,20 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		ConnectionHandler: inbound,
 	})
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(logins(options.Users))
 	return inbound, nil
+}
+
+func (h *Inbound) AcceptedConns() *usersession.Accepted {
+	return &h.accepted
 }
 
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// Added first, so run last: once the listener is closed.
+	scope.Add(h.accepted.Close)
 	if h.tlsConfig != nil {
 		err := h.tlsConfig.Start()
 		if err != nil {
@@ -174,6 +183,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	conn, onClose, ok := h.accepted.Track(conn, onClose)
+	if !ok {
+		return
+	}
 	if h.tlsConfig != nil && h.transport == nil {
 		tlsConn, err := tls.ServerHandshake(ctx, conn, h.tlsConfig)
 		if err != nil {
@@ -207,10 +220,12 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 		// are never authenticated again. Cutting a removed user therefore means
 		// closing this connection. RouteConnectionEx below blocks for as long as
 		// the multiplex session lives, so the deferred untrack is not early.
-		source := metadata.Source.String()
-		h.sessions.Track(source, conn)
-		h.sessions.Bind(user, source)
-		defer h.sessions.Untrack(source)
+		// The carrier is registered under a key of its own, because another
+		// carrier of the same client may have the same source address.
+		carrier := h.sessions.NewKey()
+		h.sessions.Track(carrier, conn)
+		h.sessions.Bind(user, carrier)
+		defer h.sessions.Untrack(carrier)
 	}
 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
@@ -256,6 +271,12 @@ func (h *Inbound) fallbackConnection(ctx context.Context, conn net.Conn, metadat
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	metadata.Destination = fallbackAddr
+	// This peer never logged in; what it sends is for the fallback server
+	// alone. The router does not sniff a connection that already has a
+	// protocol, so setting one here stops the peer's bytes from picking the
+	// rule: a DNS query matched hijack-dns and got its answer from the core's
+	// resolver. Rules by inbound or destination still apply as they did.
+	metadata.Protocol = "trojan-fallback"
 	h.logger.InfoContext(ctx, "fallback connection to ", fallbackAddr)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
@@ -272,6 +293,7 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 	metadata.InboundDetour = h.listener.ListenOptions().Detour
 	//nolint:staticcheck
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+	conn, onClose = usersession.TransportConn(conn, onClose)
 	(*Inbound)(h).NewConnection(ctx, conn, metadata, onClose)
 }
 
