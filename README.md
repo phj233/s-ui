@@ -3,6 +3,8 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
+> **Fork Notice (GPL-3.0):** This repository is a modified fork of [alireza0/s-ui](https://github.com/alireza0/s-ui) (with multi-region node management, shared quotas, and aggregated subscriptions; modified in 2026). Original license terms remain unchanged in [LICENSE](LICENSE).
+
 ![](https://img.shields.io/github/v/release/alireza0/s-ui.svg)
 ![S-UI Docker pull](https://img.shields.io/docker/pulls/alireza7/s-ui.svg)
 [![Go Report Card](https://goreportcard.com/badge/github.com/alireza0/s-ui)](https://goreportcard.com/report/github.com/alireza0/s-ui)

@@ -276,6 +276,7 @@ jobs:
           cp sui s-ui/
           cp s-ui.service s-ui/
           cp s-ui.sh s-ui/
+          cp LICENSE s-ui/
 
       # Only main saves: a tag's cache is scoped to that tag and no later run
       # could read it.
@@ -378,6 +379,7 @@ jobs:
           mkdir s-ui-windows
           cp sui.exe s-ui-windows/
           cp -r windows/* s-ui-windows/
+          cp LICENSE s-ui-windows/
 
       - name: Save Go module cache
         if: runner.os == 'Windows' && steps.go-mod-cache.outputs.cache-hit != 'true'
