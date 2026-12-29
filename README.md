@@ -1,6 +1,8 @@
 # S-UI
 **An Advanced Web Panel • Built on SagerNet/Sing-Box**
 
+[English](README.md) | [简体中文](README_zh.md)
+
 ![](https://img.shields.io/github/v/release/alireza0/s-ui.svg)
 ![S-UI Docker pull](https://img.shields.io/docker/pulls/alireza7/s-ui.svg)
 [![Go Report Card](https://goreportcard.com/badge/github.com/alireza0/s-ui)](https://goreportcard.com/report/github.com/alireza0/s-ui)
@@ -41,7 +43,9 @@
 
 ## Screenshots
 
-!["Main"](https://github.com/alireza0/s-ui-frontend/raw/main/media/main.png)
+!["Main"](docs/screenshots/main.png)
+
+!["Multi-Region Nodes"](docs/screenshots/nodes.png)
 
 [Other UI Screenshots](https://github.com/alireza0/s-ui-frontend/blob/main/screenshots.md)
 
