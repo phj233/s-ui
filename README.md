@@ -43,9 +43,9 @@
 
 ## Screenshots
 
-!["Main"](docs/screenshots/main.png)
+!["Main"](docs/screenshots/main-en.png)
 
-!["Multi-Region Nodes"](docs/screenshots/nodes.png)
+!["Multi-Region Nodes"](docs/screenshots/nodes-en.png)
 
 [Other UI Screenshots](https://github.com/alireza0/s-ui-frontend/blob/main/screenshots.md)
 

@@ -28,10 +28,10 @@
 ## 界面截图
 
 ### 主面板总览
-![S-UI 主面板](docs/screenshots/main.png)
+![S-UI 主面板](docs/screenshots/main-zh.png)
 
 ### 多地区节点管理
-![S-UI 多地区节点管理](docs/screenshots/nodes.png)
+![S-UI 多地区节点管理](docs/screenshots/nodes-zh.png)
 
 更多上游基础页面截图可参考 [screenshots.md](https://github.com/alireza0/s-ui-frontend/blob/main/screenshots.md)。
 
